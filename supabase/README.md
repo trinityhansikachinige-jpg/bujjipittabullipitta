@@ -1,0 +1,1 @@
+Apply the SQL migration in `migrations/001_store_schema.sql`, deploy both functions, and configure the secrets described in the project README. The guest tracking function uses Twilio Verify. Admin notification delivery uses Resend and should be invoked by a trusted scheduled backend workflow.
