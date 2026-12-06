@@ -1,0 +1,7 @@
+project_id = "bulli-pitta-bujji-pitta"
+
+[functions.guest-order-otp]
+verify_jwt = false
+
+[functions.send-admin-notifications]
+verify_jwt = false
