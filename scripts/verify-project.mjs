@@ -95,6 +95,21 @@ assert.match(app, /Confirmation unavailable/, "Direct confirmation routes cannot
 assert.match(app, /Guest tracking SMS could not be sent/, "Guest SMS failure does not invalidate a saved order");
 assert.match(app, /admin_update_order_status/, "Admin order status and event history use the atomic RPC");
 
+// Regression guards for the repair round (guest OTP, RLS, cancellation, runtime safety)
+const otpActions = otp.slice(otp.indexOf("Deno.serve"));
+assert.match(otpActions, /const needsPhone=action==="send"\|\|action==="verify"/, "Guest OTP: phone is only required for send/verify");
+assert.doesNotMatch(otpActions, /^\s*const phone=normalizePhone\(String\(body\.phone/m, "Guest OTP: request/submit_payment must not require a phone number");
+assert.match(otp, /function phoneMatches/, "Guest OTP: legacy 10-digit and 91-prefixed phones both verify");
+assert.match(app, /const invokeEdge = async/, "Edge Function error messages are surfaced instead of the generic non-2xx text");
+assert.doesNotMatch(app, /supabase\.functions\.invoke\('guest-order-otp'/, "All guest OTP calls go through invokeEdge");
+assert.doesNotMatch(app, /parent\.remove\(\)|image\.remove\(\)/, "Broken images are hidden, not detached from React-managed DOM");
+assert.match(finalSql, /create or replace function public\.review_cancellation_request/i, "008 makes cancellation approval atomic with the stock-restore trigger");
+assert.match(finalSql, /_insert_pending_only/, "008 stops customers inserting pre-approved cancellation/exchange requests");
+assert.match(finalSql, /'stock>0oris_admin'/, "008 re-run accepts the deparsed restrictive stock policy");
+assert.match(finalSql, /\('products','updated_at'\)/, "008 prechecks columns its functions write");
+
+assert.match(css, /\.admin-list > div > span \{\s*flex-basis: 100%;/, "Admin rows wrap on phones/tablets");
+
 const approvedColors = new Set(["#FFFFFF", "#FFF0F5", "#FFC0CB", "#FFF7FA", "#E8A0B8", "#5C3A45", "#F2D5DF"]);
 const styleColors = (theme + css).match(/#[0-9a-f]{6}/gi) || [];
 assert.ok(styleColors.length >= approvedColors.size, "The complete approved palette is defined");

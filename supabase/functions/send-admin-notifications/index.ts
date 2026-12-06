@@ -25,10 +25,14 @@ Deno.serve(async (req) => {
  if(!settings?.admin_notification_email)return Response.json({ok:false,message:"Set the admin notification email in Store Settings"},{headers:cors});
  const {data:rows,error}=await db.from("admin_notifications").select("*").is("sent_at",null).order("created_at").limit(25);
  if(error)return Response.json({ok:false,message:error.message},{status:500,headers:cors});
- let sent=0;
+ let sent=0, failed=0;
  for(const row of rows||[]){
-  const res=await fetch("https://api.resend.com/emails",{method:"POST",headers:{Authorization:`Bearer ${resend}`,"Content-Type":"application/json"},body:JSON.stringify({from:Deno.env.get("NOTIFICATION_FROM")||"Store notifications <onboarding@resend.dev>",to:[settings.admin_notification_email],subject:`${settings.store_name||"Store"}: ${row.title}`,text:row.body})});
-  if(res.ok){await db.from("admin_notifications").update({sent_at:new Date().toISOString()}).eq("id",row.id);sent++;}
+  let res: Response;
+  try { res=await fetch("https://api.resend.com/emails",{method:"POST",headers:{Authorization:`Bearer ${resend}`,"Content-Type":"application/json"},body:JSON.stringify({from:Deno.env.get("NOTIFICATION_FROM")||"Store notifications <onboarding@resend.dev>",to:[settings.admin_notification_email],subject:`${settings.store_name||"Store"}: ${row.title}`,text:row.body})}); } catch { failed++; continue; }
+  if(res.ok){
+   const {error:markError}=await db.from("admin_notifications").update({sent_at:new Date().toISOString()}).eq("id",row.id).is("sent_at",null);
+   if(markError)failed++; else sent++;
+  } else failed++;
  }
- return Response.json({ok:true,sent},{headers:cors});
+ return Response.json({ok:failed===0,sent,failed,message:failed?`${failed} notification(s) could not be sent; check RESEND_API_KEY / NOTIFICATION_FROM`:undefined},{headers:cors});
 });

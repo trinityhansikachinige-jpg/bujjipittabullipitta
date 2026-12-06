@@ -37,3 +37,31 @@ until actual payment is received or manually verified; no refund automation is i
 
 Local tests/build results will be recorded after they are run. Previous pre-edit build results do
 not validate these latest changes.
+
+
+## Repair round (static review, not yet built or run)
+
+Fixed in code:
+- guest-order-otp Edge Function: `normalizePhone()` ran for every action, so guest UTR submission
+  (`submit_payment`) and guest cancellation/exchange (`request`), which send no phone, always failed
+  with "Enter phone number with country code". Phone is now required only for send/verify.
+- guest OTP phone matching accepts both `91XXXXXXXXXX` (place_order format) and legacy 10-digit rows,
+  in the Edge Function and in `guest_order_after_otp` (008).
+- Frontend: every Edge Function error showed the generic "Edge Function returned a non-2xx status
+  code"; `invokeEdge` now surfaces the function's own message (wrong code, unknown order, etc.).
+- Frontend: broken product images were removed from React-managed DOM (`parent.remove()`), which can
+  crash later renders with a removeChild error; they are now hidden instead.
+- Frontend: after a failed order (e.g. last unit sold to someone else) the catalogue is reloaded so
+  stock shown matches the server.
+- send-admin-notifications: reports failed sends instead of always `ok:true`.
+- 008: customers could insert cancellation/exchange requests already marked `approved` (table INSERT
+  grant + permissive policy). Restrictive `*_insert_pending_only` policies now require pending,
+  admin fields empty and `customer_id = auth.uid()`.
+- 008: `review_cancellation_request` redefined: admin-only, locks request and order, restores stock
+  via the existing trigger exactly once, and closes requests for already-cancelled orders.
+- 008: `admin_update_order_status` closes pending cancellation requests when an admin cancels.
+- 008: re-running no longer fails on the deparsed restrictive stock policy (`stock>0oris_admin`);
+  prechecks now include the columns its functions write (updated_at, tracking fields, customer_id).
+
+- CSS: admin order/product rows now wrap at <=700px (previously only <=430px), so actions and the
+  status select stay usable on phones and small tablets.

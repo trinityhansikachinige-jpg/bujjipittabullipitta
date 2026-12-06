@@ -62,7 +62,10 @@ begin
  for v_required in
   select * from (values
    ('products','id'),('products','name'),('products','price'),('products','active'),
-   ('products','sizes'),('products','image_url'),
+   ('products','sizes'),('products','image_url'),('products','updated_at'),
+   ('orders','created_at'),('orders','updated_at'),('orders','tracking_number'),
+   ('orders','carrier'),('orders','estimated_delivery'),
+   ('cancellation_requests','customer_id'),('exchange_requests','customer_id'),
    ('orders','id'),('orders','order_reference'),('orders','customer_id'),
    ('orders','customer_name'),('orders','customer_phone'),('orders','customer_email'),
    ('orders','delivery_address'),('orders','delivery_city'),('orders','delivery_pincode'),
@@ -318,7 +321,7 @@ begin
   if v_policy.permissive<>'RESTRICTIVE'
      or v_policy.cmd<>'SELECT'
      or lower(regexp_replace(coalesce(v_policy.qual,''),'[[:space:]()''"]','','g'))
-        not in ('stock>0orpublic.is_admin','stock>0orpublic.is_admin()') then
+        not in ('stock>0orpublic.is_admin','stock>0oris_admin') then
    raise exception 'Unexpected products_stock_positive_read policy; migration stopped for manual review';
   end if;
  else
@@ -830,17 +833,24 @@ language plpgsql
 security definer
 set search_path=public,pg_temp
 as $$
-declare o public.orders%rowtype;
+declare
+ o public.orders%rowtype;
+ v_phone text:=regexp_replace(coalesce(p_phone,''),'\D','','g');
 begin
+ if length(v_phone)=10 then v_phone:='91'||v_phone; end if;
+ if length(coalesce(p_session_token_hash,''))<>64 then
+  raise exception 'Invalid guest session';
+ end if;
  select * into o
  from public.orders
- where order_reference = p_reference
- and customer_phone = case
-   when length(regexp_replace(coalesce(p_phone,''), '\D', '', 'g')) = 10
-   then '91' || regexp_replace(coalesce(p_phone,''), '\D', '', 'g')
-   else regexp_replace(coalesce(p_phone,''), '\D', '', 'g')
- end
- and customer_id is null;
+ where order_reference = trim(p_reference)
+ and customer_id is null
+ and (
+  -- New orders store '91XXXXXXXXXX'; legacy orders may store the bare 10-digit number.
+  regexp_replace(customer_phone,'\D','','g') = v_phone
+  or (length(v_phone)=12 and v_phone like '91%'
+      and regexp_replace(customer_phone,'\D','','g') = substr(v_phone,3))
+ );
  if not found then raise exception 'Order not found'; end if;
  insert into public.guest_order_sessions(order_id,token_hash,expires_at)
  values(o.id,p_session_token_hash,now()+interval '20 minutes');
@@ -905,6 +915,75 @@ begin
  where id=p_order_id;
  insert into public.order_events(order_id,status,note,created_by)
  values(p_order_id,v_status,'Status updated by administrator',auth.uid());
+ -- Cancelling directly closes any pending customer cancellation request, so it cannot be
+ -- "approved" later against an already-cancelled order.
+ if v_status='cancelled' then
+  update public.cancellation_requests
+  set status='approved',admin_note=coalesce(nullif(admin_note,''),'Order cancelled by administrator'),
+      reviewed_by=auth.uid(),reviewed_at=now()
+  where order_id=p_order_id and status='pending';
+ end if;
+end;
+$$;
+
+-- Cancellation approval: one transaction, order row locked, stock restored by the
+-- orders_restore_stock_on_cancel trigger exactly once (guarded by stock_restored_at).
+create or replace function public.review_cancellation_request(p_request_id uuid,p_approved boolean,p_admin_note text default '')
+returns void
+language plpgsql
+security definer
+set search_path=public,pg_temp
+as $$
+declare
+ r public.cancellation_requests%rowtype;
+ o public.orders%rowtype;
+begin
+ if auth.uid() is null or not public.is_admin() then
+  raise exception 'Administrator access required';
+ end if;
+ select * into r from public.cancellation_requests where id=p_request_id for update;
+ if not found or r.status<>'pending' then
+  raise exception 'Request is no longer pending';
+ end if;
+ select * into o from public.orders where id=r.order_id for update;
+ if not found then
+  raise exception 'Order not found';
+ end if;
+ if p_approved and o.status::text<>'cancelled'
+    and o.status::text not in ('pending','confirmed','packed') then
+  raise exception 'This order can no longer be cancelled';
+ end if;
+ update public.cancellation_requests
+ set status=case when p_approved then 'approved'::public.request_status else 'rejected'::public.request_status end,
+     admin_note=nullif(trim(coalesce(p_admin_note,'')),''),reviewed_by=auth.uid(),reviewed_at=now()
+ where id=p_request_id;
+ if p_approved and o.status::text<>'cancelled' then
+  update public.orders set status='cancelled',updated_at=now() where id=o.id;
+  insert into public.order_events(order_id,status,note,created_by)
+  values(o.id,'cancelled','Cancellation approved by administrator',auth.uid());
+ end if;
+end;
+$$;
+revoke all on function public.review_cancellation_request(uuid,boolean,text) from public;
+revoke execute on function public.review_cancellation_request(uuid,boolean,text) from anon;
+grant execute on function public.review_cancellation_request(uuid,boolean,text) to authenticated;
+
+-- Customers may only create *pending* requests for themselves. Without this, the table-level
+-- INSERT grant let a signed-in customer insert status='approved' / admin_note / reviewed_by.
+-- Restrictive policies only narrow the existing permissive ones; admin RPCs are SECURITY DEFINER.
+do $$
+declare v_t text;
+begin
+ foreach v_t in array array['cancellation_requests','exchange_requests'] loop
+  if not exists(select 1 from pg_policies where schemaname='public' and tablename=v_t
+                and policyname=v_t||'_insert_pending_only') then
+   execute format(
+    'create policy %I on public.%I as restrictive for insert to anon,authenticated
+     with check (status=''pending'' and admin_note is null and reviewed_by is null
+                 and reviewed_at is null and customer_id=auth.uid())',
+    v_t||'_insert_pending_only', v_t);
+  end if;
+ end loop;
 end;
 $$;
 revoke all on function public.admin_update_order_status(uuid,text) from public;

@@ -64,11 +64,13 @@ const categoryImageFor = slug => Object.entries(CATEGORY_IMAGES).find(([key])=>c
 const readDemo = (k, fallback) => { try { const v=localStorage.getItem('bp_'+k); return v?JSON.parse(v):fallback; } catch { return fallback; } };
 const firstRelated = rows => Array.isArray(rows)?rows[0]:rows;
 const isDemoProduct = product => String(product?.id || '').startsWith('demo-') || /images\.unsplash\.com|cdn\.yeshbecdn\.com/i.test(String(product?.image_url || product?.imageUrl || ''));
+// Hide (never detach) broken images: removing React-managed DOM nodes makes later
+// re-renders/unmounts throw "Failed to execute 'removeChild'" and blanks the page.
 const removeUnavailableProductImage = event => {
  const image=event.currentTarget;
  const parent=image.parentElement;
- if(parent?.classList.contains('product-image'))parent.remove();
- else {image.remove();parent?.classList.remove('has-photo')}
+ if(parent?.classList.contains('product-image'))parent.style.display='none';
+ else image.style.display='none';
 };
 const productImageUrl = product => {
  const source=String(product?.image_url||product?.imageUrl||'');
@@ -107,7 +109,7 @@ function ProductGallery({product}) {
  useEffect(()=>setActiveIndex(0),[product?.id]);
  if(!images.length)return null;
  const move=(delta)=>setActiveIndex(index=>((index+delta+images.length)%images.length));
- return <div className="product-gallery" onTouchStart={e=>{touchStartRef.current=e.changedTouches[0]?.clientX||0}} onTouchEnd={e=>{const end=e.changedTouches[0]?.clientX||touchStartRef.current;if(Math.abs(end-touchStartRef.current)>40)move(end<touchStartRef.current?1:-1)}}><div className="gallery-main"><button type="button" className="gallery-nav gallery-prev" aria-label="Previous product image" onClick={()=>move(-1)}>‹</button><img src={images[activeIndex]} alt={`${product.name} image ${activeIndex+1}`} onError={removeUnavailableProductImage}/>{images.length>1&&<button type="button" className="gallery-nav gallery-next" aria-label="Next product image" onClick={()=>move(1)}>›</button>}</div>{images.length>1&&<div className="gallery-thumbnails">{images.map((url,index)=><button type="button" key={`${url}-${index}`} className={index===activeIndex?'active':''} onClick={()=>setActiveIndex(index)} aria-label={`View product image ${index+1}`}><img src={url} alt="" onError={removeUnavailableProductImage}/></button>)}</div>}</div>;
+ return <div className="product-gallery" onTouchStart={e=>{touchStartRef.current=e.changedTouches[0]?.clientX||0}} onTouchEnd={e=>{const end=e.changedTouches[0]?.clientX||touchStartRef.current;if(Math.abs(end-touchStartRef.current)>40)move(end<touchStartRef.current?1:-1)}}><div className="gallery-main"><button type="button" className="gallery-nav gallery-prev" aria-label="Previous product image" onClick={()=>move(-1)}>‹</button><img src={images[activeIndex]} alt={`${product.name} image ${activeIndex+1}`} onLoad={e=>{e.currentTarget.style.display=''}} onError={removeUnavailableProductImage}/>{images.length>1&&<button type="button" className="gallery-nav gallery-next" aria-label="Next product image" onClick={()=>move(1)}>›</button>}</div>{images.length>1&&<div className="gallery-thumbnails">{images.map((url,index)=><button type="button" key={`${url}-${index}`} className={index===activeIndex?'active':''} onClick={()=>setActiveIndex(index)} aria-label={`View product image ${index+1}`}><img src={url} alt="" onError={removeUnavailableProductImage}/></button>)}</div>}</div>;
 }
 const writeDemo = (k,v) => localStorage.setItem('bp_'+k,JSON.stringify(v));
 const uid = () => crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -141,6 +143,19 @@ const safeImageExtension = (file, fallback='png') => {
  if(file?.type&&mimeMap[file.type])return mimeMap[file.type];
  const raw=String(file?.name||'').split('.').pop()?.toLowerCase()||'';
  return ['jpg','jpeg','png','webp'].includes(raw)?raw:fallback;
+};
+// supabase.functions.invoke() reports every non-2xx reply as a generic
+// "Edge Function returned a non-2xx status code"; read the function's own message instead.
+const invokeEdge = async (name, body) => {
+ if(!supabase)return {data:null,error:new Error('Supabase is not configured.')};
+ const {data,error}=await supabase.functions.invoke(name,{body});
+ if(!error)return {data,error:null};
+ let message=error.message||'Request failed';
+ try{
+  const context=error.context;
+  if(context&&typeof context.json==='function'){const parsed=await (context.bodyUsed?null:context.clone().json());if(parsed?.message)message=parsed.message}
+ }catch{}
+ return {data:null,error:new Error(message)};
 };
 const isMissingRpcError = error => {
  const msg=String(error?.message||'').toLowerCase();
@@ -395,13 +410,15 @@ function App(){
    go('/order-confirmation');
    loadStoreData();
    if(!session){
-    Promise.resolve().then(()=>supabase.functions.invoke('guest-order-otp',{body:{action:'send',order_reference:data.order_reference,phone:`+91${validation.mobile}`}})).then(otpResult=>{
+    Promise.resolve().then(()=>invokeEdge('guest-order-otp',{action:'send',order_reference:data.order_reference,phone:`+91${validation.mobile}`})).then(otpResult=>{
      if(otpResult.error||!otpResult.data?.ok)notify('Your order was placed. Guest tracking SMS could not be sent.');
     }).catch(()=>notify('Your order was placed. Guest tracking SMS could not be sent.'));
    }
   }catch(error){
    const message=error?.message||'Unable to save the order';
    fail(message);
+   // Stock/price may have changed (e.g. another customer bought the last unit): refresh the catalogue.
+   loadStoreData();
   }finally{
    submittingOrder.current=false;
    setBusy(false);
@@ -409,10 +426,10 @@ function App(){
   }
  };
  const submitUpiUtr=async(e)=>{e.preventDefault();const utr=normalizeUtr(upiUtr);if(!isValidUtr(utr))return notify('Enter a valid UTR or UPI transaction reference (6-50 letters, numbers or hyphens)');if(!confirmationOrder)return notify('Order details are unavailable');if(!session){notify('Verify this guest order before submitting the UTR');setTrackingRef(notice);setTrackingPhone(normalizeIndianPhone(checkout.phone)||checkout.phone);go('/track');return;}if(!supabase)return notify('Supabase is not configured. The UTR was not submitted.');setBusy(true);try{const {error}=await supabase.rpc('submit_upi_payment',{p_order_id:confirmationOrder.id,p_utr:utr});if(error)throw error;setConfirmationOrder(old=>({...old,payment_status:'pending_verification',utr}));setUpiUtr('');notify('UTR submitted. Payment verification is pending.')}catch(e){notify(e.message||'Unable to submit UTR')}finally{setBusy(false)}};
- const track=async(e)=>{e.preventDefault();setBusy(true);setTrackingOrder(null);setOtpSent(false);setOtp('');setGuestSessionToken('');try{if(supabase){const {data,error}=await supabase.functions.invoke('guest-order-otp',{body:{action:'send',order_reference:trackingRef.trim(),phone:trackingPhone.trim()}});if(error)throw error;if(!data?.ok)throw new Error(data?.message||'We could not verify those details');setOtpSent(true);notify('Verification code sent to the registered contact')}else{const normalized=normalizeIndianPhone(trackingPhone);const found=orders.find(o=>o.order_reference===trackingRef.trim()&&normalizeIndianPhone(o.customer_phone)===normalized);if(!found)throw new Error('Order reference or phone number does not match');setTrackingOrder(found)}}catch(e){notify(e.message)}finally{setBusy(false)}};
- const verifyOtp=async(e)=>{e.preventDefault();setBusy(true);try{const {data,error}=await supabase.functions.invoke('guest-order-otp',{body:{action:'verify',order_reference:trackingRef.trim(),phone:trackingPhone.trim(),code:otp.trim()}});if(error)throw error;if(!data?.ok)throw new Error(data?.message||'Invalid verification code');setTrackingOrder(data.order);setGuestSessionToken(data.session_token||'');setOtp('')}catch(e){notify(e.message)}finally{setBusy(false)}};
- const submitGuestUpiUtr=async(e)=>{e.preventDefault();const utr=normalizeUtr(upiUtr);if(!isValidUtr(utr))return notify('Enter a valid UTR or UPI transaction reference (6-50 letters, numbers or hyphens)');if(!supabase)return notify('Supabase is not configured. The UTR was not submitted.');if(!guestSessionToken)return notify('Verify your guest order before submitting the UTR');setBusy(true);try{const {data,error}=await supabase.functions.invoke('guest-order-otp',{body:{action:'submit_payment',session_token:guestSessionToken,utr}});if(error)throw error;if(!data?.ok)throw new Error(data?.message||'Unable to submit UTR');setTrackingOrder(old=>({...old,payment:{status:'pending_verification',utr,submitted_at:new Date().toISOString()}}));setUpiUtr('');notify('UTR submitted. Payment verification is pending.')}catch(e){notify(e.message)}finally{setBusy(false)}};
- const requestChange=async(e)=>{e.preventDefault();if(!trackingOrder)return;setBusy(true);try{if(!supabase)throw new Error('Supabase is not configured. Your request was not submitted.');if(!guestSessionToken)throw new Error('Verify your order before submitting a request');const {data,error}=await supabase.functions.invoke('guest-order-otp',{body:{action:'request',session_token:guestSessionToken,request_type:requestForm.type,reason:requestForm.reason}});if(error)throw error;if(data&&data.ok===false)throw new Error(data.message||'Unable to submit request');setTrackingOrder(old=>{if(!old)return old;const newReq={id:data?.request_id||uid(),status:'pending',reason:requestForm.reason,created_at:new Date().toISOString()};return requestForm.type==='cancellation'?{...old,cancellation_requests:[newReq,...(old.cancellation_requests||[])]}:{...old,exchange_requests:[newReq,...(old.exchange_requests||[])]}});notify('Your request has been submitted for admin review');setRequestForm({reason:'',type:'cancellation'})}catch(e){notify(e.message)}finally{setBusy(false)}};
+ const track=async(e)=>{e.preventDefault();setBusy(true);setTrackingOrder(null);setOtpSent(false);setOtp('');setGuestSessionToken('');try{if(supabase){const {data,error}=await invokeEdge('guest-order-otp',{action:'send',order_reference:trackingRef.trim(),phone:trackingPhone.trim()});if(error)throw error;if(!data?.ok)throw new Error(data?.message||'We could not verify those details');setOtpSent(true);notify('Verification code sent to the registered contact')}else{const normalized=normalizeIndianPhone(trackingPhone);const found=orders.find(o=>o.order_reference===trackingRef.trim()&&normalizeIndianPhone(o.customer_phone)===normalized);if(!found)throw new Error('Order reference or phone number does not match');setTrackingOrder(found)}}catch(e){notify(e.message)}finally{setBusy(false)}};
+ const verifyOtp=async(e)=>{e.preventDefault();setBusy(true);try{const {data,error}=await invokeEdge('guest-order-otp',{action:'verify',order_reference:trackingRef.trim(),phone:trackingPhone.trim(),code:otp.trim()});if(error)throw error;if(!data?.ok)throw new Error(data?.message||'Invalid verification code');setTrackingOrder(data.order);setGuestSessionToken(data.session_token||'');setOtp('')}catch(e){notify(e.message)}finally{setBusy(false)}};
+ const submitGuestUpiUtr=async(e)=>{e.preventDefault();const utr=normalizeUtr(upiUtr);if(!isValidUtr(utr))return notify('Enter a valid UTR or UPI transaction reference (6-50 letters, numbers or hyphens)');if(!supabase)return notify('Supabase is not configured. The UTR was not submitted.');if(!guestSessionToken)return notify('Verify your guest order before submitting the UTR');setBusy(true);try{const {data,error}=await invokeEdge('guest-order-otp',{action:'submit_payment',session_token:guestSessionToken,utr});if(error)throw error;if(!data?.ok)throw new Error(data?.message||'Unable to submit UTR');setTrackingOrder(old=>({...old,payment:{status:'pending_verification',utr,submitted_at:new Date().toISOString()}}));setUpiUtr('');notify('UTR submitted. Payment verification is pending.')}catch(e){notify(e.message)}finally{setBusy(false)}};
+ const requestChange=async(e)=>{e.preventDefault();if(!trackingOrder)return;setBusy(true);try{if(!supabase)throw new Error('Supabase is not configured. Your request was not submitted.');if(!guestSessionToken)throw new Error('Verify your order before submitting a request');const {data,error}=await invokeEdge('guest-order-otp',{action:'request',session_token:guestSessionToken,request_type:requestForm.type,reason:requestForm.reason});if(error)throw error;if(data&&data.ok===false)throw new Error(data.message||'Unable to submit request');setTrackingOrder(old=>{if(!old)return old;const newReq={id:data?.request_id||uid(),status:'pending',reason:requestForm.reason,created_at:new Date().toISOString()};return requestForm.type==='cancellation'?{...old,cancellation_requests:[newReq,...(old.cancellation_requests||[])]}:{...old,exchange_requests:[newReq,...(old.exchange_requests||[])]}});notify('Your request has been submitted for admin review');setRequestForm({reason:'',type:'cancellation'})}catch(e){notify(e.message)}finally{setBusy(false)}};
 
  const uploadImage=async(file)=>{
   const check=validateImageFile(file);
@@ -786,7 +803,7 @@ function AdminNotifications({supabase,notify}){
   if(!supabase)return;
   setSending(true);
   try{
-   const {data,error:fnError}=await supabase.functions.invoke('send-admin-notifications');
+   const {data,error:fnError}=await invokeEdge('send-admin-notifications',{});
    if(fnError)throw fnError;
    if(data&&data.ok===false)throw new Error(data.message||'Unable to send notifications');
    notify?.(`Processed queued notifications (sent: ${data?.sent??0})`);

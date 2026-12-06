@@ -2527,6 +2527,17 @@ body {
   .contact-banner {
     background: var(--pure-white);
   }
+
+  /* Admin order/product rows carry several actions plus a status select; let them wrap on
+     phones and small tablets instead of squeezing the details column to nothing. */
+  .admin-list > div {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .admin-list > div > span {
+    flex-basis: 100%;
+  }
 }
 
 @media (max-width: 430px) {

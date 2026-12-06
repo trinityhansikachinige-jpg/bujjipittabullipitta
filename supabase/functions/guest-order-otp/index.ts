@@ -14,6 +14,14 @@ function normalizePhone(value: string) {
  throw new Error("Enter phone number with country code, e.g. +91XXXXXXXXXX");
 }
 
+// Orders created by place_order store "91XXXXXXXXXX"; older orders may store 10 digits.
+function phoneMatches(stored: unknown, normalized: string) {
+ const s=String(stored||"").replace(/\D/g,""); const n=normalized.replace(/\D/g,"");
+ if(!s||!n)return false;
+ if(s===n)return true;
+ return n.startsWith("91")&&n.length===12&&s.length===10&&s===n.slice(2);
+}
+
 Deno.serve(async (req) => {
  if(req.method==="OPTIONS") return new Response("ok",{headers:cors});
  if(req.method!=="POST") return json({ok:false,message:"Method not allowed"},405);
@@ -23,12 +31,19 @@ Deno.serve(async (req) => {
   const sid=env("TWILIO_VERIFY_SERVICE_SID"), account=env("TWILIO_ACCOUNT_SID"), token=env("TWILIO_AUTH_TOKEN");
   if(!url||!service||!sid||!account||!token) throw new Error("Guest tracking is not configured. The store owner must configure Supabase and Twilio Verify secrets.");
   const db=createClient(url,service,{auth:{persistSession:false}});
-  const body=await req.json(); const action=String(body.action||""); const reference=String(body.order_reference||"").trim();
-  const phone=normalizePhone(String(body.phone||""));
+  let body: Record<string, unknown>;
+  try { body=await req.json(); } catch { return json({ok:false,message:"Invalid request body"},400); }
+  const action=String(body.action||""); const reference=String(body.order_reference||"").trim();
+  // Only send/verify carry a phone number. request/submit_payment authenticate with the
+  // short-lived guest session token, so the phone must NOT be required for them (previously
+  // normalizePhone() ran for every action and threw, breaking guest UTR + cancellation/exchange).
+  const needsPhone=action==="send"||action==="verify";
+  const phone=needsPhone?normalizePhone(String(body.phone||"")):"";
   const auth="Basic "+btoa(account+":"+token);
+  if(needsPhone&&(!reference||reference.length>64)) return json({ok:false,message:"We could not verify those order details"},404);
   if(action==="send") {
    const {data:order,error}=await db.from("orders").select("id,customer_phone,customer_id").eq("order_reference",reference).maybeSingle();
-   if(error||!order||order.customer_id!==null||order.customer_phone!==phone.replace(/\D/g,"")) return json({ok:false,message:"We could not verify those order details"},404);
+   if(error||!order||order.customer_id!==null||!phoneMatches(order.customer_phone,phone)) return json({ok:false,message:"We could not verify those order details"},404);
    const r=await fetch(`https://verify.twilio.com/v2/Services/${sid}/Verifications`,{method:"POST",headers:{Authorization:auth,"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({To:phone,Channel:"sms"})});
    const result=await r.json(); if(!r.ok)throw new Error(result.message||"Could not send verification code");
    return json({ok:true,message:"Verification code sent"});
