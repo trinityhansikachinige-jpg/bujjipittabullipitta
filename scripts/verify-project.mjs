@@ -69,9 +69,14 @@ assert.match(finalSql, /create or replace function public\.review_upi_payment/i,
 assert.match(finalSql, /create or replace function public\.record_verified_upi_payment/i, "008 ensures record_verified_upi_payment exists");
 assert.doesNotMatch(finalSql, /\b(drop\s+table|delete\s+from|truncate)\b/i, "008 does not drop or delete production data");
 
-assert.match(app, /<option value="cash_on_delivery">Cash on Delivery<\/option>/, "Cash on Delivery remains available");
-assert.match(app, /<option value="upi_qr">QR Code Payment<\/option>/, "UPI QR remains available");
-assert.match(app, /<option value="pay_at_store">Pay at Store<\/option>/, "Pay at Store remains available");
+// Payment options are rendered from availablePaymentMethods(settings): all four are kept, and an
+// option appears only when the store has configured it (UPI ID / QR image).
+assert.match(checkoutUi, /paymentMethods\.map\(method=><option key=\{method\} value=\{method\}>\{PAYMENT_METHOD_LABELS\[method\]\}<\/option>\)/, "Checkout renders every configured payment option");
+const helpers = read("../src/storeHelpers.js");
+for (const [key, label] of [["upi", "UPI Payment"], ["upi_qr", "QR Code Payment"], ["cash_on_delivery", "Cash on Delivery"], ["pay_at_store", "Pay at Store"]]) {
+ assert.match(helpers, new RegExp(`${key}: '${label}'`), `${label} remains available`);
+}
+assert.match(app, /saveConfirmation\(confirmed\)/, "Order confirmation survives a page refresh");
 assert.match(app, /Payment remains pending until confirmed by the store/, "UPI confirmation does not claim automatic payment verification");
 assert.match(app, /submit_upi_payment/, "Existing authenticated UPI submission flow is retained");
 assert.match(app, /submit_guest_upi_payment|submit_payment/, "Guest UPI submission flow is retained");
@@ -107,6 +112,20 @@ assert.match(finalSql, /create or replace function public\.review_cancellation_r
 assert.match(finalSql, /_insert_pending_only/, "008 stops customers inserting pre-approved cancellation/exchange requests");
 assert.match(finalSql, /'stock>0oris_admin'/, "008 re-run accepts the deparsed restrictive stock policy");
 assert.match(finalSql, /\('products','updated_at'\)/, "008 prechecks columns its functions write");
+assert.match(finalSql, /revoke all on table/i, "008 revokes overly broad default table privileges");
+assert.match(finalSql, /enable row level security/i, "008 enforces RLS on all store tables");
+assert.match(finalSql, /create or replace function public\.review_exchange_request/i, "008 hardens review_exchange_request search_path and admin check");
+assert.match(finalSql, /revoke all on function public\.guest_order_request/i, "008 restricts guest_order_request to service_role");
+
+// 009: admin notifications on cancellation + reliable, duplicate-free delivery
+const notifSql = read("../supabase/migrations/009_admin_notifications_delivery.sql");
+assert.match(notifSql, /create trigger orders_notify_cancelled/, "009 notifies admin whenever an order is cancelled");
+assert.match(notifSql, /create trigger cancellation_requests_notify_admin/, "009 notifies admin of cancellation requests");
+assert.match(notifSql, /for update skip locked/, "009 sender claims notifications atomically");
+assert.match(notifSql, /net\.http_post/, "009 dispatches the Edge Function automatically via pg_net");
+assert.match(adminNotifFn, /claim_admin_notifications/, "Edge Function claims rows before sending (no duplicate emails)");
+assert.match(adminNotifFn, /Idempotency-Key/, "Edge Function uses Resend idempotency keys");
+assert.doesNotMatch(app, /SUPABASE_SERVICE_ROLE_KEY|service_role/, "Service-role key never referenced by the frontend");
 
 assert.match(css, /\.admin-list > div > span \{\s*flex-basis: 100%;/, "Admin rows wrap on phones/tablets");
 

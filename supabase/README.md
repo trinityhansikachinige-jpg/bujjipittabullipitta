@@ -47,3 +47,31 @@ The frontend uses only `VITE_SUPABASE_URL` and the publishable/anon key. Service
 belong only in trusted Edge Function secrets. Guest tracking and UTR submission use the existing
 OTP/guest-session flow. UPI proofs are manually checked; QR images and payment details must be
 verified by the owner from the existing store settings and storage configuration.
+
+## Migration 009 — admin order/cancellation notifications (apply after 008)
+
+`009_admin_notifications_delivery.sql` is additive and idempotent. It adds a notification for every
+cancellation request and for every order that actually becomes cancelled, puts full order details
+(order ID, reference, status, customer, phone, email, address, items, amounts, payment method/status)
+in every order notification, prevents duplicate notifications, and makes delivery automatic.
+
+After applying 008 and 009:
+1. Deploy the updated function: `supabase functions deploy send-admin-notifications`.
+2. Function secrets: `RESEND_API_KEY`, `NOTIFICATION_CRON_SECRET` (long random string),
+   `NOTIFICATION_FROM` (a sender on a domain verified in Resend; the default `onboarding@resend.dev`
+   only delivers to the Resend account owner's own address), plus `SUPABASE_ANON_KEY`.
+3. Enable the `pg_net` extension (Database > Extensions) and add two Vault secrets (SQL Editor):
+   ```sql
+   select vault.create_secret('https://<project-ref>.supabase.co/functions/v1/send-admin-notifications','admin_notifications_function_url');
+   select vault.create_secret('<same value as NOTIFICATION_CRON_SECRET>','admin_notifications_cron_secret');
+   ```
+   Each new notification then calls the function right after the order/cancellation commits.
+4. Optional retry safety net (pg_cron enabled):
+   ```sql
+   select cron.schedule('admin-notifications-retry','*/5 * * * *',$$select net.http_post(
+     url:=(select decrypted_secret from vault.decrypted_secrets where name='admin_notifications_function_url'),
+     headers:=jsonb_build_object('Content-Type','application/json','Authorization','Bearer '||(select decrypted_secret from vault.decrypted_secrets where name='admin_notifications_cron_secret')),
+     body:='{}'::jsonb)$$);
+   ```
+5. Set the admin notification email in Admin > Settings. Failed sends show in Admin > Notifications
+   with the Resend error and are retried (up to 8 attempts).

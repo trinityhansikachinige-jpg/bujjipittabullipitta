@@ -17,8 +17,10 @@
 --      idempotency.
 --   7. Updates submit_upi_payment and submit_guest_upi_payment to accept both 'upi' and 'upi_qr'
 --      and allow resubmission after rejection.
---   8. Hardens review_upi_payment, record_verified_upi_payment, guest_order_after_otp, and adds
---      idempotent stock restoration on order cancellation (guarded by orders.stock_restored_at).
+--   8. Hardens review_upi_payment, record_verified_upi_payment, guest_order_after_otp,
+--      review_exchange_request, adds idempotent stock restoration on order cancellation
+--      (guarded by orders.stock_restored_at), and strips overly broad public/anon/authenticated
+--      table & function privileges while enforcing RLS on all store tables.
 
 begin;
 
@@ -30,6 +32,8 @@ declare
  v_payment_attnum smallint;
  v_payment_constraint record;
  v_payment_constraint_shape text;
+ v_payment_methods_found text;
+ v_payment_leftover text;
  v_has_valid_payment_check boolean := false;
  v_has_stock_check boolean := false;
  v_stock_attnum smallint;
@@ -186,16 +190,36 @@ begin
     and v_payment_attnum=any(conkey)
  loop
   v_payment_constraint_shape:=lower(v_payment_constraint.expression);
+  v_payment_constraint_shape:=replace(v_payment_constraint_shape,'::character varying[]','');
+  v_payment_constraint_shape:=replace(v_payment_constraint_shape,'::character varying','');
+  v_payment_constraint_shape:=replace(v_payment_constraint_shape,'::varchar[]','');
+  v_payment_constraint_shape:=replace(v_payment_constraint_shape,'::varchar','');
   v_payment_constraint_shape:=replace(v_payment_constraint_shape,'::text[]','');
   v_payment_constraint_shape:=replace(v_payment_constraint_shape,'::text','');
   v_payment_constraint_shape:=regexp_replace(v_payment_constraint_shape,'[[:space:]()''"]','','g');
 
-  if v_payment_constraint_shape='payment_method=anyarray[cash_on_delivery,pay_at_store,upi_qr]' then
+  if v_payment_constraint_shape='payment_methodisnotnull' then
+   continue;
+  end if;
+
+  select coalesce(string_agg(distinct m[1], ',' order by m[1]), '')
+  into v_payment_methods_found
+  from regexp_matches(v_payment_constraint_shape, '(cash_on_delivery|pay_at_store|upi_qr|upi)', 'g') as t(m);
+
+  v_payment_leftover:=regexp_replace(
+   v_payment_constraint_shape,
+   '(cash_on_delivery|pay_at_store|upi_qr|upi|payment_method|anyarray|or|=|\[|\]|,)',
+   '',
+   'g'
+  );
+
+  if v_payment_leftover='' and v_payment_methods_found='cash_on_delivery,pay_at_store,upi_qr' then
    execute format('alter table public.orders drop constraint %I', v_payment_constraint.conname);
-  elsif v_payment_constraint_shape='payment_method=anyarray[cash_on_delivery,pay_at_store,upi,upi_qr]' then
+  elsif v_payment_leftover='' and v_payment_methods_found='cash_on_delivery,pay_at_store,upi,upi_qr' then
    v_has_valid_payment_check:=true;
   else
-   raise exception 'Unexpected orders.payment_method constraint %; migration stopped for review', v_payment_constraint.conname;
+   raise exception 'Unexpected orders.payment_method constraint % (%); migration stopped for review',
+    v_payment_constraint.conname, v_payment_constraint.expression;
   end if;
  end loop;
 
@@ -282,14 +306,51 @@ begin
 end;
 $$;
 
--- Keep active out-of-stock products readable so the storefront can show "Out of Stock"
--- instead of 404, while checkout atomically blocks inactive or out-of-stock purchases.
+-- Enforce RLS across all store tables, keep active+in-stock products readable for customers
+-- while admins retain full visibility, and lock down overly broad public/anon/authenticated grants.
 do $$
 declare
  v_qual text;
  v_rls_enabled boolean;
  v_policy record;
+ v_tbl text;
 begin
+ foreach v_tbl in array array[
+  'profiles','categories','products','product_images','shipping_methods',
+  'store_settings','orders','order_items','order_events','upi_payments',
+  'guest_order_sessions','cancellation_requests','exchange_requests',
+  'contact_messages','admin_notifications'
+ ] loop
+  execute format('alter table public.%I enable row level security', v_tbl);
+ end loop;
+
+ -- Fail closed if any sensitive table has an unconditionally open (true) permissive policy.
+ if exists(
+  select 1 from pg_policies p
+  where p.schemaname='public'
+    and p.permissive='PERMISSIVE'
+    and p.tablename in (
+     'profiles','store_settings','orders','order_items','order_events',
+     'upi_payments','guest_order_sessions','cancellation_requests',
+     'exchange_requests','admin_notifications'
+    )
+    and (
+     lower(regexp_replace(coalesce(p.qual,''),'[[:space:]()]','','g')) in ('true','1=1')
+     or lower(regexp_replace(coalesce(p.with_check,''),'[[:space:]()]','','g')) in ('true','1=1')
+    )
+ ) then
+  raise exception 'Unsafe open SELECT/ALL RLS policy detected on private table; migration stopped for manual review';
+ end if;
+
+ if exists(
+  select 1 from pg_policies p
+  where p.schemaname='public'
+    and p.tablename='guest_order_sessions'
+    and ('anon'::name=any(p.roles) or 'authenticated'::name=any(p.roles) or 'public'::name=any(p.roles))
+ ) then
+  raise exception 'Unexpected client policy on guest_order_sessions; migration stopped for manual review';
+ end if;
+
  select relrowsecurity into v_rls_enabled
  from pg_class where oid='public.products'::regclass;
  if not v_rls_enabled then
@@ -302,14 +363,27 @@ begin
 
  if found then
   v_qual:=lower(regexp_replace(coalesce(v_policy.qual,''),'[[:space:]()''"]','','g'));
-  if v_qual not in ('activeoris_admin','activeorpublic.is_admin')
-     or v_policy.permissive<>'PERMISSIVE'
-     or v_policy.cmd<>'SELECT' then
-   raise exception 'Unexpected products_public_read policy; migration stopped for manual review';
+  if v_qual not in (
+   'activeoris_admin','activeorpublic.is_admin',
+   'is_adminoractive','public.is_adminoractive',
+   'active=trueoris_admin','active=trueorpublic.is_admin',
+   'is_adminoractive=true','public.is_adminoractive=true'
+  ) or v_policy.permissive<>'PERMISSIVE' or v_policy.cmd<>'SELECT' then
+   raise exception 'Unexpected products_public_read policy (%); migration stopped for manual review', v_policy.qual;
   end if;
  else
   create policy products_public_read on public.products
    for select to anon,authenticated
+   using(active or public.is_admin());
+ end if;
+
+ select * into v_policy
+ from pg_policies
+ where schemaname='public' and tablename='products'
+   and policyname='products_active_read';
+ if not found then
+  create policy products_active_read on public.products
+   as restrictive for select to anon,authenticated
    using(active or public.is_admin());
  end if;
 
@@ -331,6 +405,27 @@ begin
  end if;
 end;
 $$;
+
+-- Strip overly broad Supabase default privileges and grant only the exact minimal privileges required.
+revoke all on table
+ public.profiles, public.categories, public.products, public.product_images,
+ public.shipping_methods, public.store_settings, public.orders, public.order_items,
+ public.order_events, public.upi_payments, public.guest_order_sessions,
+ public.cancellation_requests, public.exchange_requests, public.contact_messages,
+ public.admin_notifications
+from public, anon, authenticated;
+
+revoke all on public.storefront_settings from public, anon, authenticated;
+
+grant usage on schema public to anon, authenticated;
+grant select on public.categories, public.products, public.product_images, public.shipping_methods, public.storefront_settings to anon, authenticated;
+grant select, insert, update, delete on public.categories, public.products, public.product_images, public.shipping_methods, public.store_settings to authenticated;
+grant select, update on public.profiles, public.orders to authenticated;
+grant select on public.order_items, public.upi_payments, public.contact_messages to authenticated;
+grant select, insert on public.order_events to authenticated;
+grant select, insert, update on public.cancellation_requests, public.exchange_requests to authenticated;
+grant insert on public.contact_messages to anon, authenticated;
+grant select, update on public.admin_notifications to authenticated;
 
 create or replace function public.place_order(p_customer jsonb)
 returns jsonb
@@ -1029,7 +1124,43 @@ begin
  return new;
 end;
 $$;
-revoke all on function public.restore_stock_on_order_cancel() from public;
+revoke all on function public.restore_stock_on_order_cancel() from public, anon, authenticated;
+
+create or replace function public.review_exchange_request(p_request_id uuid,p_approved boolean,p_admin_note text default '')
+returns void
+language plpgsql
+security definer
+set search_path=public,pg_temp
+as $$
+begin
+ if auth.uid() is null or not public.is_admin() then
+  raise exception 'Administrator access required';
+ end if;
+ update public.exchange_requests
+ set status=case when p_approved then 'approved'::public.request_status else 'rejected'::public.request_status end,
+     admin_note=nullif(trim(coalesce(p_admin_note,'')),''),reviewed_by=auth.uid(),reviewed_at=now()
+ where id=p_request_id and status='pending';
+ if not found then
+  raise exception 'Request is no longer pending';
+ end if;
+end;
+$$;
+revoke all on function public.review_exchange_request(uuid,boolean,text) from public, anon;
+grant execute on function public.review_exchange_request(uuid,boolean,text) to authenticated;
+
+revoke all on function public.guest_order_request(text,text,text) from public, anon, authenticated;
+grant execute on function public.guest_order_request(text,text,text) to service_role;
+
+do $$
+begin
+ if to_regprocedure('public.handle_new_user()') is not null then
+  revoke all on function public.handle_new_user() from public, anon, authenticated;
+ end if;
+ if to_regprocedure('public.notify_request_created()') is not null then
+  revoke all on function public.notify_request_created() from public, anon, authenticated;
+ end if;
+end;
+$$;
 
 do $$
 declare

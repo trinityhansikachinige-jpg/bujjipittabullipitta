@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
  HOME_DELIVERY_FEE,
  MAX_QTY_PER_PRODUCT,
+ availablePaymentMethods,
  computeOrderTotals,
  hasAvailableStock,
  isSizeValidForProduct,
@@ -176,6 +177,12 @@ const validSettings = {
  assert.equal(res.ok, false);
  assert.match(res.message, /Supabase is not configured/i);
 }
+
+// 5b. Only configured payment options are offered at checkout
+assert.deepEqual(availablePaymentMethods({}), ["cash_on_delivery", "pay_at_store"], "No UPI ID: only COD / Pay at Store");
+assert.deepEqual(availablePaymentMethods({ upi_id: "shop@upi" }), ["upi", "cash_on_delivery", "pay_at_store"]);
+assert.deepEqual(availablePaymentMethods({ upi_id: "shop@upi", qr_payments_enabled: true, upi_qr_image_url: "" }), ["upi", "cash_on_delivery", "pay_at_store"], "QR needs an image");
+assert.deepEqual(availablePaymentMethods({ upi_id: "shop@upi", qr_payments_enabled: true, upi_qr_image_url: "https://x/qr.png" }), ["upi", "upi_qr", "cash_on_delivery", "pay_at_store"]);
 
 // 6. Image validation
 assert.equal(validateImageFile({ type: "image/jpeg", size: 1024 }).ok, true);

@@ -77,6 +77,20 @@ export const computeOrderTotals = items => {
   };
 };
 
+// Payment options the store can actually accept right now. UPI needs the owner's UPI ID; QR also
+// needs an uploaded QR image and the QR switch. Cash on Delivery and Pay at Store need no setup.
+export const PAYMENT_METHOD_LABELS = {
+  upi: 'UPI Payment',
+  upi_qr: 'QR Code Payment',
+  cash_on_delivery: 'Cash on Delivery',
+  pay_at_store: 'Pay at Store'
+};
+export const availablePaymentMethods = settings => ALLOWED_PAYMENT_METHODS.filter(method => {
+  if (method === 'upi') return !!String(settings?.upi_id || '').trim();
+  if (method === 'upi_qr') return !!(settings?.qr_payments_enabled && String(settings?.upi_id || '').trim() && String(settings?.upi_qr_image_url || '').trim());
+  return true;
+});
+
 export const validateCheckoutInput = ({
   items,
   products,
@@ -108,7 +122,7 @@ export const validateCheckoutInput = ({
     if (supabaseConfigured && !product) {
       return {
         ok: false,
-        message: 'Your cart has invalid or outdated item details. Remove the affected item and add it again before placing your order.'
+        message: `${item?.name || 'An item in your cart'} is sold out or no longer available. Please remove it from your cart.`
       };
     }
     if (product) {
