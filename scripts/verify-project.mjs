@@ -94,6 +94,8 @@ assert.match(app, /review_cancellation_request/, "Cancellation review remains co
 assert.match(app, /review_exchange_request/, "Exchange review remains connected");
 assert.match(app, /product_images/, "Product image management remains connected");
 assert.match(app, /category_id:category\.id/, "Product category relationship remains persisted");
+assert.match(app, /category:categoryName/, "Product category name is persisted in saveProduct");
+assert.match(app, /<label>Department<select required value=\{newProduct\.department\}[\s\S]*?<label>Category<select required value=\{newProduct\.category_id\}/, "Admin Add Product places mandatory Category dropdown below Department");
 assert.match(app, /Unable to load store data:/, "Storefront API failures are visible");
 assert.match(app, /Supabase is not configured\. The order was not created\./, "Preview mode cannot fake successful orders");
 assert.match(app, /Confirmation unavailable/, "Direct confirmation routes cannot show fake success");
