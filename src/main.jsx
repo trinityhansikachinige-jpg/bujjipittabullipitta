@@ -4,26 +4,37 @@ import { supabase, supabaseConfigured } from './supabase';
 import {
  ALLOWED_IMAGE_TYPES,
  availablePaymentMethods,
+ computeDeliveryFee,
+ generateUniqueProductSlug,
+ isAgeValidForProduct,
+ isDeliveryChargeConfigured,
+ isPantsCategory,
+ KIDS_AGES,
+ MAX_BULK_PRODUCTS,
+ MAX_IMAGE_BYTES,
+ MAX_PRODUCT_STOCK,
+ maxPurchasableQty,
+ normalizeIndianPhone,
+ normalizeUtr,
  PAYMENT_METHOD_LABELS,
+ parseUniqueList,
  computeOrderTotals,
  hasAvailableStock,
  isSizeValidForProduct,
  isValidUtr,
- MAX_IMAGE_BYTES,
- maxPurchasableQty,
- normalizeIndianPhone,
- normalizeUtr,
+ sizeOptionsForProduct,
+ STOCK_OPTIONS,
  validateCheckoutInput,
- validateImageFile
+ validateImageFile,
+ validateProductInput
 } from './storeHelpers';
 import './theme.css';
 import './app.css';
 
 const money = n => {
  const amount=Number(n);
- return Number.isFinite(amount)?new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR',maximumFractionDigits:0}).format(amount):'Unavailable';
+ return Number.isFinite(amount)?new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR',maximumFractionDigits:2}).format(amount):'Unavailable';
 };
-const HOME_DELIVERY_FEE = 50;
 const MAX_QTY_PER_PRODUCT = 20;
 const paymentWhatsAppUrl = (order, whatsappNumber) => {
  const phone=String(whatsappNumber||'').replace(/\D/g,'');
@@ -41,12 +52,50 @@ const isValidCheckoutItem = item => isUuid(item?.product_id)
  && Number(item.qty)<=MAX_QTY_PER_PRODUCT
  && Number.isFinite(Number(item?.price))
  && Number(item.price)>0;
-const productMatchesCategory = (product,category,slug) => !!category&&(
- String(product.category_id||'')===String(category.id||'')||
- categoryKey(product.category)===categoryKey(category.name)||
- categoryKey(product.category)===categoryKey(category.slug)||
- slugify(product.category)===slug
-);
+const formatItemVariant = item => {
+ const parts=[item?.size,item?.age].map(v=>String(v||'').trim()).filter(Boolean);
+ return parts.length?` (${parts.join(', ')})`:'';
+};
+const defaultSizesForSelection = (department, categoryName='') => {
+ const options=sizeOptionsForProduct(department,categoryName);
+ const dept=normalizeDept(department);
+ if(dept==='women')return ['S','M','L','XL'];
+ if(dept==='men')return options.slice(0,4);
+ return options.slice(0,2);
+};
+const createEmptyProductForm = (department='women', categoryName='') => ({
+ name:'',
+ department,
+ category:'',
+ category_id:'',
+ price:'',
+ compare_at_price:'',
+ delivery_charge:'',
+ stock:'',
+ sizes:defaultSizesForSelection(department,categoryName),
+ age_options:normalizeDept(department)==='kids'?KIDS_AGES.slice(0,3):[],
+ description:'',
+ featured:false,
+ active:true
+});
+const createBulkRow = (department='women') => ({
+ ...createEmptyProductForm(department),
+ localId:uid(),
+ files:[],
+ primaryIndex:0,
+ error:''
+});
+const productMatchesCategory = (product,category,slug) => {
+ if(!category)return false;
+ if(category.department&&product.department&&normalizeDept(product.department)!==normalizeDept(category.department))return false;
+ if(product.category_id&&isUuid(category.id))return String(product.category_id)===String(category.id);
+ return (
+  String(product.category_id||'')===String(category.id||'')||
+  categoryKey(product.category)===categoryKey(category.name)||
+  categoryKey(product.category)===categoryKey(category.slug)||
+  slugify(product.category)===slug
+ );
+};
 const CATEGORY_IMAGES={
  sarees:'/images/women/sarees.webp',
  kurtis:'/images/women/kurthis.jpg',
@@ -201,8 +250,17 @@ function App(){
  const [cart,setCart]=useState(()=>readDemo('cart',[])
   .filter(item=>!isDemoProduct({id:item.product_id,image_url:item.image_url}))
   .map(item=>({...item,price:isValidCheckoutItem(item)?Number(item.price):Number.NaN})));
- const [buyNowItem,setBuyNowItem]=useState(null);
+ const loadSavedBuyNow = () => { try { return JSON.parse(sessionStorage.getItem('bp_buy_now')||'null'); } catch { return null; } };
+ const saveBuyNowState = item => { try { if(item)sessionStorage.setItem('bp_buy_now',JSON.stringify(item)); else sessionStorage.removeItem('bp_buy_now'); } catch {} };
+ const loadPostAuthRedirect = () => { try { return sessionStorage.getItem('bp_post_auth_redirect')||''; } catch { return ''; } };
+ const savePostAuthRedirect = path => { try { if(path)sessionStorage.setItem('bp_post_auth_redirect',path); else sessionStorage.removeItem('bp_post_auth_redirect'); } catch {} };
+ const [buyNowItem,setBuyNowItemState]=useState(loadSavedBuyNow);
+ const setBuyNowItem=item=>{saveBuyNowState(item);setBuyNowItemState(item)};
+ const [postAuthRedirect,setPostAuthRedirectState]=useState(loadPostAuthRedirect);
+ const setPostAuthRedirect=path=>{savePostAuthRedirect(path);setPostAuthRedirectState(path)};
+ const [authReady,setAuthReady]=useState(!supabaseConfigured);
  const [detailSize,setDetailSize]=useState('');
+ const [detailAge,setDetailAge]=useState('');
  const [placingOrder,setPlacingOrder]=useState(false);
  const submittingOrder=useRef(false);
  const [orderIdempotencyKey,setOrderIdempotencyKey]=useState(loadOrderIdempotencyKey);
@@ -219,7 +277,19 @@ function App(){
  const [checkout,setCheckout]=useState({name:'',phone:'',address:'',city:'',state:'',pincode:'',payment_method:'upi'});
  const [confirmationOrder,setConfirmationOrder]=useState(loadSavedConfirmation);
  const [upiUtr,setUpiUtr]=useState('');
- const [newProduct,setNewProduct]=useState({name:'',department:'women',category:'',category_id:'',price:'',compare_at_price:'',stock:'1',sizes:'S,M,L,XL',description:'',featured:false,active:true});const [newProductFiles,setNewProductFiles]=useState([]);const [newProductPrimary,setNewProductPrimary]=useState(0);
+ const [newProduct,setNewProduct]=useState(()=>createEmptyProductForm('women'));const [newProductFiles,setNewProductFiles]=useState([]);const [newProductPrimary,setNewProductPrimary]=useState(0);
+ const [productAdminMode,setProductAdminMode]=useState('single');
+ const [bulkRows,setBulkRows]=useState(()=>[createBulkRow('women'),createBulkRow('women')]);
+ const [bulkSummary,setBulkSummary]=useState('');
+ const [bulkBusy,setBulkBusy]=useState(false);
+ const submittingBulk=useRef(false);
+ const submittingSingle=useRef(false);
+ const [editingProductId,setEditingProductId]=useState(null);
+ const [editForm,setEditForm]=useState(null);
+ const [stockEditId,setStockEditId]=useState(null);
+ const [stockDraft,setStockDraft]=useState('');
+ const [adminProductSearch,setAdminProductSearch]=useState('');
+ const [adminProductDept,setAdminProductDept]=useState('all');
  const [requestForm,setRequestForm]=useState({reason:'',type:'cancellation'});
  const [requestRows,setRequestRows]=useState([]);
  const [contact,setContact]=useState({name:'',email:'',phone:'',message:''});
@@ -229,33 +299,48 @@ function App(){
  const isAdmin=profile?.role==='admin'; const isLoggedIn=!!session?.user;
 
  const notify=m=>setToast(m);
- const go=(path)=>{history.pushState({},'',path);setRoute(path);setSelected(null);setDetailSize('');setMobileMenuOpen(false);window.scrollTo(0,0);};
- useEffect(()=>{const pop=()=>{setRoute(location.pathname);setSelected(null);setDetailSize('');setMobileMenuOpen(false)};window.addEventListener('popstate',pop);return()=>window.removeEventListener('popstate',pop)},[]);
- useEffect(()=>{setDetailSize('')},[route]);
+ const go=(path)=>{history.pushState({},'',path);setRoute(path);setSelected(null);setDetailSize('');setDetailAge('');setMobileMenuOpen(false);window.scrollTo(0,0);};
+ useEffect(()=>{const pop=()=>{setRoute(location.pathname);setSelected(null);setDetailSize('');setDetailAge('');setMobileMenuOpen(false)};window.addEventListener('popstate',pop);return()=>window.removeEventListener('popstate',pop)},[]);
+ useEffect(()=>{setDetailSize('');setDetailAge('')},[route]);
  useEffect(()=>{if(toast){const t=setTimeout(()=>setToast(''),3500);return()=>clearTimeout(t)}},[toast]);
  useEffect(()=>{const elements=document.querySelectorAll('.reveal:not(.is-visible)');if(window.matchMedia('(prefers-reduced-motion: reduce)').matches||!('IntersectionObserver' in window)){elements.forEach(element=>element.classList.add('is-visible'));return}const observer=new IntersectionObserver(entries=>entries.forEach(entry=>{if(entry.isIntersecting){entry.target.classList.add('is-visible');observer.unobserve(entry.target)}}),{threshold:.12,rootMargin:'0px 0px -24px 0px'});elements.forEach(element=>observer.observe(element));return()=>observer.disconnect()},[route,products,categories]);
  useEffect(()=>{writeDemo('cart',cart)},[cart]);
  useEffect(()=>{if(demoMode){writeDemo('products',products);writeDemo('orders',orders);writeDemo('categories',categories);writeDemo('shipping',shipping);writeDemo('settings',settings)}},[products,orders,categories,shipping,settings]);
- useEffect(()=>{if(!supabase)return;supabase.auth.getSession().then(({data})=>setSession(data.session));const {data:{subscription}}=supabase.auth.onAuthStateChange((_e,s)=>{setSession(s);setProfile(null)});return()=>subscription.unsubscribe()},[]);
+ useEffect(()=>{if(!supabase)return;supabase.auth.getSession().then(({data})=>{setSession(data.session);setAuthReady(true)});const {data:{subscription}}=supabase.auth.onAuthStateChange((_e,s)=>{setSession(s);setProfile(null);setAuthReady(true)});return()=>subscription.unsubscribe()},[]);
  useEffect(()=>{if(!supabase||!session?.user)return;supabase.from('profiles').select('*').eq('id',session.user.id).maybeSingle().then(({data,error})=>{if(error){notify(error.message);return}setProfile(data||null)})},[session]);
 
+ const fetchAllRows = async buildQuery => {
+  const pageSize=1000;
+  const rows=[];
+  for(let from=0;;from+=pageSize){
+   const {data,error}=await buildQuery().range(from,from+pageSize-1);
+   if(error)return {data:null,error};
+   const batch=data||[];
+   rows.push(...batch);
+   if(batch.length<pageSize)return {data:rows,error:null};
+  }
+ };
  const loadStoreData=async()=>{
   if(!supabaseConfigured||!supabase)return;
-  let productQuery=supabase.from('products').select('*').order('created_at',{ascending:false});
-  let categoryQuery=supabase.from('categories').select('*').order('sort_order');
+  const buildProductQuery=()=>{
+   let q=supabase.from('products').select('*').order('created_at',{ascending:false}).order('id',{ascending:false});
+   if(!isAdmin)q=q.eq('active',true);
+   return q;
+  };
+  const buildCategoryQuery=()=>{
+   let q=supabase.from('categories').select('*').order('sort_order').order('id');
+   if(!isAdmin)q=q.eq('active',true);
+   return q;
+  };
   let shippingQuery=supabase.from('shipping_methods').select('*').order('sort_order');
-  if(!isAdmin){
-   productQuery=productQuery.eq('active',true);
-   categoryQuery=categoryQuery.eq('active',true);
-   shippingQuery=shippingQuery.eq('active',true);
-  }
+  if(!isAdmin)shippingQuery=shippingQuery.eq('active',true);
   const settingsTable=isAdmin?'store_settings':'storefront_settings';
   const [p,c,s,st,pi]=await Promise.all([
-   productQuery,
-   categoryQuery,
+   fetchAllRows(buildProductQuery),
+   fetchAllRows(buildCategoryQuery),
    shippingQuery,
    supabase.from(settingsTable).select('*').limit(1).maybeSingle(),
-   supabase.from('product_images').select('*').order('sort_order',{ascending:true})
+   fetchAllRows(()=>supabase.from('product_images').select('*').order('sort_order',{ascending:true}).order('id'))
   ]);
   const errors=[p.error,c.error,s.error,st.error,pi.error].filter(Boolean);
   setStorefrontError(errors.length?`Unable to load store data: ${errors.map(error=>error.message).join('; ')}`:'');
@@ -273,37 +358,42 @@ function App(){
 
  const cartItems=cart.map(item=>{
   const product=products.find(candidate=>candidate.id===item.product_id);
-  return product?{...item,price:Number(product.price),stock:product.stock,active:product.active,sizes:product.sizes}:{...item,price:supabaseConfigured?Number.NaN:Number(item.price)};
+  return product?{...item,price:Number(product.price),delivery_charge:product.delivery_charge,delivery_charge_configured:product.delivery_charge_configured,stock:product.stock,active:product.active,sizes:product.sizes,age_options:product.age_options}:{...item,price:supabaseConfigured?Number.NaN:Number(item.price)};
  });
  const cartCount=cart.reduce((total,item)=>total+(Number(item.qty)||0),0);
+ const cartTotals=computeOrderTotals(cartItems,products);
  const subtotal=cartItems.reduce((sum,item)=>sum+Number(item.price)*Number(item.qty),0);
+ const cartDeliveryFee=cartTotals.deliveryFee;
+ const cartDeliveryBreakdown=cartTotals.deliveryBreakdown||[];
+ const cartDeliveryMissing=cartTotals.unconfiguredProducts||[];
  const checkoutItems=(buyNowItem?[buyNowItem]:cartItems).map(item=>{
   const product=products.find(candidate=>candidate.id===item.product_id);
-  return product?{...item,price:Number(product.price),stock:product.stock,active:product.active,sizes:product.sizes}:{...item,price:supabaseConfigured?Number.NaN:Number(item.price)};
+  return product?{...item,price:Number(product.price),delivery_charge:product.delivery_charge,delivery_charge_configured:product.delivery_charge_configured,stock:product.stock,active:product.active,sizes:product.sizes,age_options:product.age_options}:{...item,price:supabaseConfigured?Number.NaN:Number(item.price)};
  });
- const checkoutTotals=computeOrderTotals(checkoutItems);
- const checkoutDeliveryFee=checkoutItems.length?HOME_DELIVERY_FEE:0;
+ const checkoutTotals=computeOrderTotals(checkoutItems,products);
+ const checkoutDeliveryInfo=computeDeliveryFee(checkoutItems,products);
+ const checkoutDeliveryFee=Number.isFinite(checkoutTotals.deliveryFee)?checkoutTotals.deliveryFee:checkoutDeliveryInfo.totalDeliveryFee;
+ const checkoutDeliveryBreakdown=checkoutTotals.deliveryBreakdown?.length?checkoutTotals.deliveryBreakdown:checkoutDeliveryInfo.breakdown;
+ const checkoutDeliveryMissing=checkoutTotals.unconfiguredProducts?.length?checkoutTotals.unconfiguredProducts:checkoutDeliveryInfo.unconfiguredProducts;
  const checkoutStockOk=checkoutItems.every(item=>{
   const product=products.find(candidate=>candidate.id===item.product_id);
   if(supabaseConfigured&&!product)return false;
   if(!product)return true;
   const totalForProduct=checkoutItems.filter(x=>x.product_id===item.product_id).reduce((sum,x)=>sum+Number(x.qty||0),0);
-  return product.active===true&&hasAvailableStock(product,totalForProduct)&&isSizeValidForProduct(product,item.size);
+  return product.active===true&&hasAvailableStock(product,totalForProduct)&&isSizeValidForProduct(product,item.size)&&isAgeValidForProduct(product,item.age)&&isDeliveryChargeConfigured(product);
  });
  const checkoutItemsValid=checkoutItems.length>0&&checkoutItems.every(isValidCheckoutItem)&&checkoutStockOk;
  const checkoutSubtotal=checkoutItems.length?(checkoutItemsValid?checkoutTotals.subtotal:Number.NaN):0;
  useEffect(()=>{
   if(route==='/checkout'){
-   // A product that sold out (or was deactivated) disappears from the catalogue; say so plainly
-   // instead of the generic "invalid or outdated item details" text, which also overwrote the
-   // server's "out of stock" message after a lost race for the last unit.
    const goneItem=supabaseConfigured&&storeLoading===false&&checkoutItems.find(item=>!products.some(candidate=>candidate.id===item.product_id));
    if(goneItem)setCheckoutError(`${goneItem.name||'An item in your cart'} is sold out or no longer available. Please remove it from your cart.`);
    else if(checkoutItems.length&&!checkoutItems.every(isValidCheckoutItem))setCheckoutError('Your cart has invalid or outdated item details. Remove the affected item and add it again before placing your order.');
-   else if(checkoutItems.length&&!checkoutStockOk)setCheckoutError('One or more items in your cart are out of stock, unavailable, or missing a required size. Please review your cart.');
+   else if(checkoutDeliveryMissing.length>0)setCheckoutError(`Delivery charge has not been configured by the store for ${checkoutDeliveryMissing.join(', ')}. Checkout cannot proceed until the store sets a delivery charge.`);
+   else if(checkoutItems.length&&!checkoutStockOk)setCheckoutError('One or more items in your cart are out of stock, unavailable, or missing a required size or age. Please review your cart.');
    else setCheckoutError('');
   }
- },[route,checkoutItems.length,checkoutItemsValid,checkoutStockOk,products,storeLoading]);
+ },[route,checkoutItems.length,checkoutItemsValid,checkoutStockOk,checkoutDeliveryMissing.join('|'),products,storeLoading]);
 
  // Only offer payment options the store has configured; an unconfigured default (UPI with no
  // UPI ID) previously made every first "Place Order" attempt fail with "UPI payment is not configured".
@@ -313,28 +403,34 @@ function App(){
  },[paymentMethods.join('|'),checkout.payment_method]);
 
  const activeProducts=products.filter(p=>p.active===true&&!isDemoProduct(p)&&hasAvailableStock(p,1));
- const add=(p,size='')=>{
+ const add=(p,size='',age='')=>{
   if(p.active!==true)return notify('This product is currently unavailable');
   if(!isUuid(p.id)||!Number.isFinite(Number(p.price))||Number(p.price)<=0)return notify('Product pricing is unavailable. Please contact the store.');
+  if(!isAgeValidForProduct(p,age))return notify('Please select an age');
+  if(!isSizeValidForProduct(p,size))return notify('Please select a size');
   const maxAllowed=maxPurchasableQty(p);
   if(maxAllowed<=0)return notify('This product is currently out of stock');
   const existingQty=cart.filter(x=>x.product_id===p.id).reduce((total,item)=>total+Number(item.qty||0),0);
   if(existingQty>=maxAllowed)return notify(p.stock!=null&&Number(p.stock)<MAX_QTY_PER_PRODUCT?`Only ${maxAllowed} in stock for ${p.name}`:`You can order up to ${MAX_QTY_PER_PRODUCT} of this product`);
   setCart(old=>{
-   const key=p.id+'|'+size;
+   const key=[p.id,size||'',age||''].join('|');
    const found=old.find(x=>x.key===key);
    const productQty=old.filter(x=>x.product_id===p.id).reduce((total,item)=>total+Number(item.qty||0),0);
    if(productQty>=maxAllowed)return old;
-   return found?old.map(x=>x.key===key?{...x,qty:x.qty+1}:x):[...old,{key,product_id:p.id,name:p.name,price:Number(p.price),image_url:productImageUrls(p)[0]||'',size,qty:1}];
+   return found?old.map(x=>x.key===key?{...x,qty:x.qty+1}:x):[...old,{key,product_id:p.id,name:p.name,price:Number(p.price),delivery_charge:p.delivery_charge,image_url:productImageUrls(p)[0]||'',size,age,qty:1}];
   });
   notify('Added to My Cart');
  };
- const buyNow=(p,size='')=>{
+ const buyNow=(p,size='',age='')=>{
   if(p.active!==true)return notify('This product is currently unavailable');
   if(!isUuid(p.id)||!Number.isFinite(Number(p.price))||Number(p.price)<=0)return notify('Product pricing is unavailable. Please contact the store.');
+  if(!isAgeValidForProduct(p,age))return notify('Please select an age');
+  if(!isSizeValidForProduct(p,size))return notify('Please select a size');
   if(!hasAvailableStock(p,1))return notify('This product is currently out of stock');
-  const item={key:p.id+'|'+size,product_id:p.id,name:p.name,price:Number(p.price),image_url:productImageUrls(p)[0]||'',size,qty:1};
-  setBuyNowItem(item);setCheckoutError('');go('/checkout');
+  const item={key:[p.id,size||'',age||''].join('|'),product_id:p.id,name:p.name,price:Number(p.price),delivery_charge:p.delivery_charge,image_url:productImageUrls(p)[0]||'',size,age,qty:1};
+  setBuyNowItem(item);setCheckoutError('');
+  if(!isLoggedIn)setPostAuthRedirect('/checkout');
+  go('/checkout');
  };
  const qty=(key,n)=>setCart(old=>old.map(item=>{
   if(item.key!==key)return item;
@@ -368,7 +464,14 @@ function App(){
    if(profileError)throw profileError;
    if(route==='/admin/login'&&who?.role!=='admin'){notify('Signed in, but this account does not have administrator access');go('/account');return}
    notify('Signed in successfully');
-   go(who?.role==='admin'?'/admin':'/account');
+   const pendingRedirect=postAuthRedirect||loadPostAuthRedirect();
+   if(route!=='/admin/login'&&pendingRedirect==='/checkout'){
+    setPostAuthRedirect('');
+    go('/checkout');
+   }else{
+    setPostAuthRedirect('');
+    go(who?.role==='admin'?'/admin':'/account');
+   }
   }catch(e){notify(e.message)}finally{setBusy(false)}
  };
  const signUp=async(e)=>{
@@ -377,20 +480,30 @@ function App(){
    if(!supabase)throw new Error('Connect Supabase to enable customer registration.');
    const {data,error}=await supabase.auth.signUp({email:authEmail.trim(),password:authPassword,options:{data:{full_name:checkout.name.trim()||''}}});
    if(error)throw error;
-   if(data?.session){notify('Account created and signed in');go('/account')}
-   else notify('Check your email to confirm your account');
+   if(data?.session){
+    notify('Account created and signed in');
+    const pendingRedirect=postAuthRedirect||loadPostAuthRedirect();
+    setPostAuthRedirect('');
+    go(pendingRedirect==='/checkout'?'/checkout':'/account');
+   }
+   else notify('Check your email to confirm your account, then sign in to continue checkout');
   }catch(e){notify(e.message)}finally{setBusy(false)}
  };
- const signOut=async()=>{await supabase?.auth.signOut();setSession(null);setProfile(null);go('/')};
+ const signOut=async()=>{await supabase?.auth.signOut();setSession(null);setProfile(null);setOrders([]);setPostAuthRedirect('');setEditingProductId(null);setEditForm(null);go('/')};
 
  const placeOrder=async(e)=>{
   e.preventDefault();
   if(submittingOrder.current||placingOrder||busy)return;
   setCheckoutError('');
   const fail=message=>{setCheckoutError(message);notify(message)};
+  if(!isLoggedIn){
+   setPostAuthRedirect('/checkout');
+   fail('Please log in or create an account before placing an order.');
+   return;
+  }
   const checkoutItems=(buyNowItem?[buyNowItem]:cartItems).map(item=>{
    const product=products.find(candidate=>candidate.id===item.product_id);
-   return product?{...item,price:Number(product.price),stock:product.stock,active:product.active,sizes:product.sizes}:{...item,price:supabaseConfigured?Number.NaN:Number(item.price)};
+   return product?{...item,price:Number(product.price),delivery_charge:product.delivery_charge,delivery_charge_configured:product.delivery_charge_configured,stock:product.stock,active:product.active,sizes:product.sizes,age_options:product.age_options}:{...item,price:supabaseConfigured?Number.NaN:Number(item.price)};
   });
   const validation=validateCheckoutInput({
    items:checkoutItems,
@@ -399,7 +512,8 @@ function App(){
    settings,
    supabaseConfigured,
    idempotencyKey:orderIdempotencyKey,
-   customerEmail:session?.user?.email||null
+   customerEmail:session?.user?.email||null,
+   isLoggedIn
   });
   if(!validation.ok){fail(validation.message);return}
   if(!supabase){fail('Supabase is not configured. The order was not created. Configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');return}
@@ -407,7 +521,8 @@ function App(){
   setBusy(true);
   setPlacingOrder(true);
   try{
-   const payload={customer_name:checkout.name.trim(),customer_phone:validation.mobile,customer_email:session?.user?.email||null,delivery_address:checkout.address.trim(),delivery_city:checkout.city.trim(),delivery_state:checkout.state.trim(),delivery_pincode:checkout.pincode.trim(),payment_method:checkout.payment_method,idempotency_key:orderIdempotencyKey,items:checkoutItems.map(x=>({product_id:x.product_id,quantity:Number(x.qty),size:x.size||null}))};
+   const usedOrderKey=orderIdempotencyKey;
+   const payload={customer_name:checkout.name.trim(),customer_phone:validation.mobile,customer_email:session?.user?.email||null,delivery_address:checkout.address.trim(),delivery_city:checkout.city.trim(),delivery_state:checkout.state.trim(),delivery_pincode:checkout.pincode.trim(),payment_method:checkout.payment_method,idempotency_key:usedOrderKey,items:checkoutItems.map(x=>({product_id:x.product_id,quantity:Number(x.qty),size:x.size||null,age:x.age||null}))};
    const rpcController=new AbortController();
    const rpcTimeout=setTimeout(()=>rpcController.abort(),25000);
    let rpcResult;
@@ -426,7 +541,30 @@ function App(){
    const nextOrderKey=uid();
    setOrderIdempotencyKey(nextOrderKey);
    try{sessionStorage.setItem('bp_order_idempotency_key',nextOrderKey)}catch{}
-   const confirmed={id:data.id,order_reference:data.order_reference,subtotal:data.subtotal,delivery_fee:data.delivery_fee,total:data.total,payment_method:data.payment_method||checkout.payment_method,customer_phone:validation.mobile};
+   const confirmed={
+    id:data.id,
+    order_reference:data.order_reference,
+    status:data.status||'pending',
+    subtotal:data.subtotal,
+    delivery_fee:data.delivery_fee,
+    total:data.total,
+    payment_method:data.payment_method||checkout.payment_method,
+    customer_name:checkout.name.trim(),
+    customer_phone:validation.mobile,
+    delivery_address:[checkout.address,checkout.city,checkout.state,checkout.pincode].map(s=>s.trim()).filter(Boolean).join(', '),
+    created_at:new Date().toISOString(),
+    items:checkoutItems.map(x=>({
+     product_id:x.product_id,
+     product_name:x.name,
+     product_image_url:x.image_url||'',
+     size:x.size||null,
+     age:x.age||null,
+     delivery_charge:Number(x.delivery_charge??0),
+     quantity:Number(x.qty),
+     unit_price:Number(x.price),
+     line_total:Number(x.price)*Number(x.qty)
+    }))
+   };
    setNotice(data.order_reference);
    setConfirmationOrder(confirmed);
    saveConfirmation(confirmed);
@@ -437,6 +575,7 @@ function App(){
    notify(data.duplicate?'This order was already placed. Showing its confirmation.':'Your order has been placed successfully');
    go('/order-confirmation');
    loadStoreData();
+   Promise.resolve().then(()=>invokeEdge('send-whatsapp-notifications',{action:'dispatch_order',order_id:data.id,idempotency_key:usedOrderKey})).catch(()=>{});
    if(!session){
     Promise.resolve().then(()=>invokeEdge('guest-order-otp',{action:'send',order_reference:data.order_reference,phone:`+91${validation.mobile}`})).then(otpResult=>{
      if(otpResult.error||!otpResult.data?.ok)notify('Your order was placed. Guest tracking SMS could not be sent.');
@@ -459,15 +598,18 @@ function App(){
  const submitGuestUpiUtr=async(e)=>{e.preventDefault();const utr=normalizeUtr(upiUtr);if(!isValidUtr(utr))return notify('Enter a valid UTR or UPI transaction reference (6-50 letters, numbers or hyphens)');if(!supabase)return notify('Supabase is not configured. The UTR was not submitted.');if(!guestSessionToken)return notify('Verify your guest order before submitting the UTR');setBusy(true);try{const {data,error}=await invokeEdge('guest-order-otp',{action:'submit_payment',session_token:guestSessionToken,utr});if(error)throw error;if(!data?.ok)throw new Error(data?.message||'Unable to submit UTR');setTrackingOrder(old=>({...old,payment:{status:'pending_verification',utr,submitted_at:new Date().toISOString()}}));setUpiUtr('');notify('UTR submitted. Payment verification is pending.')}catch(e){notify(e.message)}finally{setBusy(false)}};
  const requestChange=async(e)=>{e.preventDefault();if(!trackingOrder)return;setBusy(true);try{if(!supabase)throw new Error('Supabase is not configured. Your request was not submitted.');if(!guestSessionToken)throw new Error('Verify your order before submitting a request');const {data,error}=await invokeEdge('guest-order-otp',{action:'request',session_token:guestSessionToken,request_type:requestForm.type,reason:requestForm.reason});if(error)throw error;if(data&&data.ok===false)throw new Error(data.message||'Unable to submit request');setTrackingOrder(old=>{if(!old)return old;const newReq={id:data?.request_id||uid(),status:'pending',reason:requestForm.reason,created_at:new Date().toISOString()};return requestForm.type==='cancellation'?{...old,cancellation_requests:[newReq,...(old.cancellation_requests||[])]}:{...old,exchange_requests:[newReq,...(old.exchange_requests||[])]}});notify('Your request has been submitted for admin review');setRequestForm({reason:'',type:'cancellation'})}catch(e){notify(e.message)}finally{setBusy(false)}};
 
- const uploadImage=async(file)=>{
+ const uploadImageAsset=async(file)=>{
   const check=validateImageFile(file);
   if(!check.ok)throw new Error(check.error);
-  if(!supabase)return URL.createObjectURL(file);
+  if(!supabase)return {url:URL.createObjectURL(file),path:''};
   const ext=safeImageExtension(file,'jpg'),path=`${uid()}.${ext}`;
   const {error}=await supabase.storage.from('product-images').upload(path,file,{upsert:false,contentType:file.type||undefined});
   if(error)throw error;
-  return supabase.storage.from('product-images').getPublicUrl(path).data.publicUrl;
+  const publicUrl=supabase.storage.from('product-images').getPublicUrl(path)?.data?.publicUrl||'';
+  if(!publicUrl)throw new Error('Image uploaded but public URL could not be resolved');
+  return {url:publicUrl,path};
  };
+ const uploadImage=async(file)=>(await uploadImageAsset(file)).url;
  const uploadUpiQr=async(file)=>{
   if(!file)return '';
   const check=validateImageFile(file);
@@ -510,91 +652,232 @@ function App(){
   throw insertError||new Error('Unable to resolve category');
  };
 
+ const orderFilesWithPrimary = (files, primaryIndex=0) => {
+  const ordered=[...(files||[])];
+  if(primaryIndex>0&&ordered[primaryIndex])ordered.unshift(...ordered.splice(primaryIndex,1));
+  return ordered;
+ };
+ const isSlugCollisionError = error => {
+  if(error?.code!=='23505')return false;
+  const text=`${error?.message||''} ${error?.details||''} ${error?.constraint||''}`.toLowerCase();
+  return !text.trim()||text.includes('slug')||text.includes('products_slug_key');
+ };
+ const removeUploadedAssets=async(paths)=>{
+  const cleanPaths=(paths||[]).filter(Boolean);
+  if(supabase&&cleanPaths.length){
+   try{await supabase.storage.from('product-images').remove(cleanPaths)}catch{}
+  }
+ };
+ const insertProductWithUniqueSlug = async ({row,orderedFiles}) => {
+  if(supabase){
+   const uploaded=[];
+   try{
+    for(const file of orderedFiles)uploaded.push(await uploadImageAsset(file));
+   }catch(uploadError){
+    await removeUploadedAssets(uploaded.map(u=>u.path));
+    throw uploadError;
+   }
+   const uploadedUrls=uploaded.map(u=>u.url);
+   const uploadedPaths=uploaded.map(u=>u.path);
+   let created=null;
+   let lastError=null;
+   for(let attempt=0;attempt<3;attempt++){
+    const slug=generateUniqueProductSlug(row.name);
+    const {data,error}=await supabase.from('products').insert({...row,slug,image_url:uploadedUrls[0]||null}).select().single();
+    if(!error&&data){created=data;lastError=null;break}
+    lastError=error;
+    if(!isSlugCollisionError(error))break;
+   }
+   if(lastError||!created){
+    await removeUploadedAssets(uploadedPaths);
+    throw lastError||new Error('Unable to save product');
+   }
+   if(uploadedUrls.length){
+    const {error:imageError}=await supabase.from('product_images').insert(uploadedUrls.map((url,i)=>({product_id:created.id,url,sort_order:i})));
+    if(imageError){
+     // Roll back orphaned product row and uploaded files so partial saves never persist.
+     try{await supabase.from('products').delete().eq('id',created.id)}catch{}
+     await removeUploadedAssets(uploadedPaths);
+     throw imageError;
+    }
+   }
+   return created;
+  }
+  const urls=orderedFiles.map(file=>URL.createObjectURL(file));
+  return {...row,id:uid(),slug:generateUniqueProductSlug(row.name),image_url:urls[0]||null,images:urls.map((url,i)=>({id:uid(),url,sort_order:i}))};
+ };
  const saveProduct=async(e)=>{
   e.preventDefault();
-  const name=newProduct.name.trim();
+  if(submittingSingle.current||busy)return;
   const department=normalizeDept(newProduct.department);
-  const price=Number(newProduct.price);
-  const stockValue=newProduct.stock===''?0:Math.floor(Number(newProduct.stock));
   const availableCategories=categoriesForDepartment(department);
-  const selectedCategory=availableCategories.find(c=>String(c.id)===String(newProduct.category_id));
-  if(!name||!Number.isFinite(price)||price<=0){notify('Enter a product name and valid price');return}
-  if(!['women','men','kids'].includes(department)){notify('Select a valid department (Women, Men or Kids)');return}
-  if(!Number.isInteger(stockValue)||stockValue<0){notify('Enter a valid non-negative stock quantity');return}
-  if(!selectedCategory||!String(selectedCategory.name||'').trim()){notify('Select a category saved under the selected department before saving this product');return}
-  const orderedFiles=[...newProductFiles];
-  if(newProductPrimary>0&&orderedFiles[newProductPrimary])orderedFiles.unshift(...orderedFiles.splice(newProductPrimary,1));
+  const validation=validateProductInput(newProduct,{categories:availableCategories,isEdit:false});
+  if(!validation.ok){notify(validation.message);return}
+  const orderedFiles=orderFilesWithPrimary(newProductFiles,newProductPrimary);
   for(const file of orderedFiles){const check=validateImageFile(file);if(!check.ok){notify(check.error);return}}
+  submittingSingle.current=true;
   setBusy(true);
   try{
-   const category=await resolveCategoryForSave(selectedCategory,department);
+   const v=validation.value;
+   const category=await resolveCategoryForSave(v.selectedCategory,department);
    if(!category||(supabase&&!isUuid(category.id)))throw new Error('Unable to resolve category');
    const categoryName=String(category.name).trim();
-   const row={name,slug:slugify(name),department:normalizeDept(category.department)||department,category_id:category.id,category:categoryName,description:newProduct.description.trim(),price,compare_at_price:Number(newProduct.compare_at_price)||null,stock:stockValue,sizes:String(newProduct.sizes).split(',').map(x=>x.trim()).filter(Boolean),featured:newProduct.featured,active:newProduct.active};
-   if(supabase){
-    const uploaded=[];
-    for(const file of orderedFiles)uploaded.push(await uploadImage(file));
-    const {data:created,error}=await supabase.from('products').insert({...row,image_url:uploaded[0]||null}).select().single();
-    if(error)throw error;
-    if(uploaded.length){
-     const {error:imageError}=await supabase.from('product_images').insert(uploaded.map((url,i)=>({product_id:created.id,url,sort_order:i})));
-     if(imageError)throw imageError;
-    }
-    await loadStoreData();
-   }else{
-    const urls=orderedFiles.map(file=>URL.createObjectURL(file));
-    setProducts(old=>[{...row,id:uid(),image_url:urls[0]||null,images:urls.map((url,i)=>({id:uid(),url,sort_order:i}))},...old]);
-   }
-   setNewProduct({name:'',department:'women',category:'',category_id:'',price:'',compare_at_price:'',stock:'1',sizes:'S,M,L,XL',description:'',featured:false,active:true});
+   const row={name:v.name,department:normalizeDept(category.department)||department,category_id:category.id,category:categoryName,description:v.description,price:v.price,compare_at_price:v.compare_at_price,delivery_charge:v.delivery_charge,delivery_charge_configured:v.delivery_charge_configured,stock:v.stock,sizes:v.sizes,age_options:v.age_options,featured:v.featured,active:v.active};
+   const created=await insertProductWithUniqueSlug({row,orderedFiles});
+   if(supabase)await loadStoreData();
+   else setProducts(old=>[created,...old]);
+   setNewProduct(createEmptyProductForm('women'));
    setNewProductFiles([]);
    setNewProductPrimary(0);
    notify('Product saved');
-  }catch(error){notify(error?.message||'Unable to save product')}finally{setBusy(false)}
+  }catch(error){notify(error?.message||'Unable to save product')}finally{submittingSingle.current=false;setBusy(false)}
  };
- const editProduct=async product=>{
-  if(!supabase){notify('Product editing requires Supabase configuration');return}
-  const name=prompt('Product name',product.name);if(name===null)return;
-  const department=prompt('Department (women, men or kids)',product.department);if(department===null)return;
-  const normalizedDepartment=department.trim().toLowerCase();
-  if(!['women','men','kids'].includes(normalizedDepartment)){notify('Choose women, men or kids');return}
-  const departmentCategories=categoriesForDepartment(normalizedDepartment);
-  if(!departmentCategories.length){notify('Add an active category for this department before editing the product');return}
-  const currentCategory=departmentCategories.find(category=>String(category.id)===String(product.category_id)||categoryKey(category.name)===categoryKey(product.category))?.name||product.category||'';
-  const categoryName=prompt(`Category name (${departmentCategories.map(category=>category.name).join(', ')})`,currentCategory);if(categoryName===null)return;
-  const chosenCategory=departmentCategories.find(item=>item.name.trim().toLowerCase()===categoryName.trim().toLowerCase());
-  if(!chosenCategory){notify('Select an exact category name for the chosen department');return}
-  const description=prompt('Description',product.description||'');if(description===null)return;
-  const priceValue=prompt('Price',String(product.price));if(priceValue===null)return;
-  const price=Number(priceValue);
-  if(!Number.isFinite(price)||price<=0){notify('Enter a valid product price');return}
-  const compareValue=prompt('Compare-at price (optional)',product.compare_at_price??'');if(compareValue===null)return;
-  const compareAt=compareValue.trim()===''?null:Number(compareValue);
-  if(compareAt!==null&&(!Number.isFinite(compareAt)||compareAt<0)){notify('Enter a valid compare-at price');return}
-  const stockPrompt=prompt('Available stock quantity',String(product.stock??0));if(stockPrompt===null)return;
-  const stockValue=Math.floor(Number(stockPrompt));
-  if(!Number.isInteger(stockValue)||stockValue<0){notify('Enter a valid non-negative stock quantity');return}
-  const sizesValue=prompt('Sizes (comma separated)',(product.sizes||[]).join(','));if(sizesValue===null)return;
+ const updateBulkRow=(localId,updater)=>setBulkRows(old=>old.map(row=>row.localId===localId?{...(typeof updater==='function'?updater(row):{...row,...updater}),error:''}:row));
+ const addBulkRow=()=>setBulkRows(old=>{
+  if(old.length>=MAX_BULK_PRODUCTS){notify(`You can add up to ${MAX_BULK_PRODUCTS} products at a time`);return old}
+  return [...old,createBulkRow('women')];
+ });
+ const removeBulkRow=localId=>setBulkRows(old=>old.length<=1?[createBulkRow('women')]:old.filter(row=>row.localId!==localId));
+ const saveBulkProducts=async(e)=>{
+  e.preventDefault();
+  if(submittingBulk.current||bulkBusy||busy)return;
+  if(!bulkRows.length)return notify('Add at least one product row');
+  if(bulkRows.length>MAX_BULK_PRODUCTS)return notify(`You can bulk add at most ${MAX_BULK_PRODUCTS} products at a time`);
+  const prepared=[];
+  const nextRowsWithErrors=bulkRows.map(row=>{
+   const dept=normalizeDept(row.department);
+   const validation=validateProductInput(row,{categories:categoriesForDepartment(dept),isEdit:false});
+   if(!validation.ok)return {...row,error:validation.message};
+   const orderedFiles=orderFilesWithPrimary(row.files,row.primaryIndex);
+   for(const file of orderedFiles){
+    const check=validateImageFile(file);
+    if(!check.ok)return {...row,error:check.error};
+   }
+   prepared.push({localId:row.localId,row,validated:validation.value,orderedFiles});
+   return {...row,error:''};
+  });
+  if(!prepared.length){
+   setBulkRows(nextRowsWithErrors);
+   setBulkSummary(`0 saved · ${nextRowsWithErrors.length} row(s) have validation errors. Fix highlighted rows and try again.`);
+   notify('Fix the highlighted product row(s) before saving');
+   return;
+  }
+  submittingBulk.current=true;
+  setBulkBusy(true);
+  setBulkSummary('');
+  const categoryCache=new Map();
+  const savedIds=new Set();
+  const demoCreated=[];
+  const errorMap=new Map(nextRowsWithErrors.filter(r=>r.error).map(r=>[r.localId,r.error]));
+  try{
+   for(const entry of prepared){
+    try{
+     const v=entry.validated;
+     const cacheKey=`${v.department}|${v.selectedCategory.id||v.selectedCategory.slug}`;
+     let category=categoryCache.get(cacheKey);
+     if(!category){
+      category=await resolveCategoryForSave(v.selectedCategory,v.department);
+      if(!category||(supabase&&!isUuid(category.id)))throw new Error('Unable to resolve category');
+      categoryCache.set(cacheKey,category);
+     }
+     const categoryName=String(category.name).trim();
+     const dbRow={name:v.name,department:normalizeDept(category.department)||v.department,category_id:category.id,category:categoryName,description:v.description,price:v.price,compare_at_price:v.compare_at_price,delivery_charge:v.delivery_charge,delivery_charge_configured:v.delivery_charge_configured,stock:v.stock,sizes:v.sizes,age_options:v.age_options,featured:v.featured,active:v.active};
+     const created=await insertProductWithUniqueSlug({row:dbRow,orderedFiles:entry.orderedFiles});
+     savedIds.add(entry.localId);
+     if(!supabase)demoCreated.push(created);
+    }catch(err){
+     errorMap.set(entry.localId,err?.message||'Unable to save this product');
+    }
+   }
+   if(savedIds.size){
+    if(supabase)await loadStoreData();
+    else setProducts(old=>[...demoCreated,...old]);
+   }
+   const remaining=nextRowsWithErrors.filter(row=>!savedIds.has(row.localId)).map(row=>({...row,error:errorMap.get(row.localId)||row.error||''}));
+   const failedCount=remaining.length;
+   const savedCount=savedIds.size;
+   if(failedCount===0){
+    setBulkRows([createBulkRow('women')]);
+    setBulkSummary(`Saved all ${savedCount} product(s) successfully.`);
+    notify(`Saved ${savedCount} product(s)`);
+   }else{
+    setBulkRows(remaining);
+    setBulkSummary(`Saved ${savedCount} product(s); ${failedCount} failed — fix highlighted row(s) below and retry.`);
+    notify(savedCount?`Saved ${savedCount}, ${failedCount} failed`:`${failedCount} product(s) failed — check row errors`);
+   }
+  }finally{
+   submittingBulk.current=false;
+   setBulkBusy(false);
+  }
+ };
+ const editProduct=product=>{
+  const dept=normalizeDept(product.department)||'women';
+  const deptCategories=categoriesForDepartment(dept);
+  const matchedCategory=deptCategories.find(c=>String(c.id)===String(product.category_id)||categoryKey(c.name)===categoryKey(product.category)||categoryKey(c.slug)===categoryKey(product.category));
+  const rawStock=product.stock===null||product.stock===undefined?Number.NaN:Number(product.stock);
+  const normalizedStock=Number.isInteger(rawStock)&&rawStock>=0&&rawStock<=MAX_PRODUCT_STOCK?String(rawStock):'';
+  setEditingProductId(product.id);
+  setStockEditId(null);
+  setEditForm({
+   id:product.id,
+   slug:product.slug||'',
+   name:product.name||'',
+   department:dept,
+   category_id:matchedCategory?String(matchedCategory.id):'',
+   price:String(product.price??''),
+   compare_at_price:product.compare_at_price??'',
+   delivery_charge:isDeliveryChargeConfigured(product)?String(product.delivery_charge):'',
+   stock:normalizedStock,
+   sizes:parseUniqueList(product.sizes||[]),
+   age_options:parseUniqueList(product.age_options||[]),
+   description:product.description||'',
+   featured:Boolean(product.featured),
+   active:product.active!==false
+  });
+ };
+ const saveEditProduct=async(e)=>{
+  e.preventDefault();
+  if(!editForm||busy)return;
+  const department=normalizeDept(editForm.department);
+  const availableCategories=categoriesForDepartment(department);
+  const validation=validateProductInput(editForm,{categories:availableCategories,isEdit:true});
+  if(!validation.ok){notify(validation.message);return}
   setBusy(true);
   try{
-   const category=await resolveCategoryForSave(chosenCategory,normalizedDepartment);
-   const changes={name:name.trim(),slug:slugify(name),department:normalizedDepartment,category_id:category.id,category:category.name,description:description.trim(),price,compare_at_price:compareAt,stock:stockValue,sizes:sizesValue.split(',').map(size=>size.trim()).filter(Boolean),updated_at:new Date().toISOString()};
-   const {data,error}=await supabase.from('products').update(changes).eq('id',product.id).select().single();
-   if(error)throw error;
-   await loadStoreData();
+   const v=validation.value;
+   const category=await resolveCategoryForSave(v.selectedCategory,department);
+   if(!category||(supabase&&!isUuid(category.id)))throw new Error('Unable to resolve category');
+   const categoryName=String(category.name).trim();
+   const changes={name:v.name,slug:editForm.slug||generateUniqueProductSlug(v.name),department:normalizeDept(category.department)||department,category_id:category.id,category:categoryName,description:v.description,price:v.price,compare_at_price:v.compare_at_price,delivery_charge:v.delivery_charge,delivery_charge_configured:v.delivery_charge_configured,stock:v.stock,sizes:v.sizes,age_options:v.age_options,featured:v.featured,active:v.active,updated_at:new Date().toISOString()};
+   if(supabase){
+    const {error}=await supabase.from('products').update(changes).eq('id',editForm.id).select().single();
+    if(error)throw error;
+    await loadStoreData();
+   }else{
+    setProducts(old=>old.map(item=>item.id===editForm.id?{...item,...changes}:item));
+   }
+   setEditingProductId(null);
+   setEditForm(null);
    notify('Product updated');
   }catch(error){notify(error?.message||'Unable to update product')}finally{setBusy(false)}
  };
- const updateProductStock=async product=>{
+ const updateProductStock=product=>{
+  setEditingProductId(null);
+  setStockEditId(old=>old===product.id?null:product.id);
+  const rawStock=product.stock===null||product.stock===undefined?Number.NaN:Number(product.stock);
+  setStockDraft(Number.isInteger(rawStock)&&rawStock>=0&&rawStock<=MAX_PRODUCT_STOCK?String(rawStock):'');
+ };
+ const saveInlineStock=async(product,nextStockValue)=>{
   if(!supabase){notify('Stock editing requires Supabase configuration');return}
-  const raw=prompt(`Update stock for ${product.name}`,String(product.stock??0));
-  if(raw===null)return;
-  const stockValue=Math.floor(Number(raw));
-  if(!Number.isInteger(stockValue)||stockValue<0){notify('Enter a valid non-negative stock quantity');return}
+  if(nextStockValue===''||nextStockValue===null||nextStockValue===undefined){notify(`Select a stock quantity between 0 and ${MAX_PRODUCT_STOCK}`);return}
+  const stockValue=Number(nextStockValue);
+  if(!Number.isInteger(stockValue)||stockValue<0||stockValue>MAX_PRODUCT_STOCK){notify(`Select a stock quantity between 0 and ${MAX_PRODUCT_STOCK}`);return}
   setBusy(true);
   try{
    const {data,error}=await supabase.from('products').update({stock:stockValue,updated_at:new Date().toISOString()}).eq('id',product.id).select().single();
    if(error)throw error;
    setProducts(old=>old.map(item=>item.id===product.id?{...item,...data}:item));
+   setStockEditId(null);
    notify('Stock updated');
   }catch(error){notify(error?.message||'Unable to update stock')}finally{setBusy(false)}
  };
@@ -659,9 +942,9 @@ function App(){
  if(route==='/order-confirmation'&&(!confirmationOrder?.id||!notice)){content=<main className="page narrow empty"><SectionTitle eyebrow="ORDER STATUS" title="Confirmation unavailable"/><p>We can only show an order confirmation after Supabase confirms that the order was saved.</p><button className="btn" onClick={()=>go('/cart')}>RETURN TO MY CART</button></main>}
  else if(route==='/'||route==='/home'){content=<><section className="hero"><div className="hero-content"><p className="eyebrow">SATYA SAI CLOTH STORE <span>✦</span> OUR COLLECTION</p><h1>The secret of great style is to feel good in what you wear</h1><p>Discover lovely styles for every age, every occasion and every little moment.</p><div className="hero-actions"><button className="btn btn-hero" onClick={()=>{setFilter('women');setCategoryFilter('all');go('/shop')}}>SHOP WOMEN'S COLLECTION <span aria-hidden="true">↗</span></button><button className="hero-link" onClick={()=>{setFilter('all');setCategoryFilter('all');go('/shop')}}>EXPLORE ALL COLLECTIONS <span aria-hidden="true">→</span></button></div><div className="hero-caption"><span className="hero-caption-line"/><span>THOUGHTFULLY CHOSEN. BEAUTIFULLY WORN.</span></div></div><div className="hero-index"><span>01</span><i/> A NEW SEASON OF STYLE</div></section><section className="home-band collection-section reveal"><div className="wrap"><SectionTitle eyebrow="CURATED WITH LOVE" title="Women’s Collection"/>{categoryCards('women')}</div></section><section className="home-white collection-section reveal"><div className="wrap"><SectionTitle eyebrow="TIMELESS, REFINED" title="Men’s Collection"/>{categoryCards('men')}</div></section><section className="home-band collection-section reveal"><div className="wrap"><SectionTitle eyebrow="LITTLE MOMENTS, BIG STYLE" title="Kids’ Collection"/>{categoryCards('kids')}</div></section><section className="home-white collection-section reveal"><div className="wrap"><SectionTitle eyebrow="JUST ARRIVED" title="New Arrivals"/>{productGrid(activeProducts.filter(p=>p.featured).concat(activeProducts.filter(p=>!p.featured)).slice(0,8))}</div></section><section className="contact-banner reveal"><div><p className="eyebrow">HERE FOR YOU</p><h2>We'd love to hear from you.</h2><p>Questions about a piece or an order? We're happy to help.</p></div><div className="contact-banner-actions"><button className="btn btn-light" onClick={()=>go('/contact')}>GET IN TOUCH <span aria-hidden="true">↗</span></button>{settings.whatsapp_number&&<a className="contact-whatsapp" href={`https://wa.me/${String(settings.whatsapp_number).replace(/\D/g,'')}`} target="_blank" rel="noreferrer">CHAT ON WHATSAPP <span aria-hidden="true">↗</span></a>}</div></section><section className="thanks"><p>✦ &nbsp; MADE FOR EVERY MOMENT &nbsp; ✦</p><h2>Thank you for shopping with us</h2><span>With love, Satya Sai Clothing Store</span></section></>}
  else if(route==='/shop'){const shopCategories=filter==='all'?['women','men','kids'].flatMap(d=>categoriesForDepartment(d)):categoriesForDepartment(filter);const selectedCategory=shopCategories.find(c=>c&&typeof c==='object'&&((c.slug||slugify(c.name))===categoryFilter||slugify(c.slug||c.name)===categoryFilter));const searchTerm=search.trim().toLowerCase();content=<main className="page"><SectionTitle eyebrow="FIND YOUR STYLE" title="Shop All"/><div className="filters"><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search products"/><select value={filter} onChange={e=>{setFilter(e.target.value);setCategoryFilter('all')}}><option value="all">All departments</option><option value="women">Women</option><option value="men">Men</option><option value="kids">Kids</option></select><select value={categoryFilter} onChange={e=>setCategoryFilter(e.target.value)}><option value="all">All categories</option>{shopCategories.map(c=><option key={c.id||c.slug} value={c.slug||slugify(c.name)}>{c.name}</option>)}</select></div>{productGrid(activeProducts.filter(p=>(filter==='all'||normalizeDept(p.department)===filter)&&(!searchTerm||p.name.toLowerCase().includes(searchTerm)||String(p.category||'').toLowerCase().includes(searchTerm))&&(categoryFilter==='all'||productMatchesCategory(p,selectedCategory,categoryFilter))))}</main>}
- else if(route.startsWith('/product/')){const p=selected||activeProducts.find(x=>x.slug===route.split('/')[2]||x.id===route.split('/')[2]);const outOfStock=p&&p.stock!==undefined&&p.stock!==null&&Number(p.stock)<=0;const lowStock=p&&p.stock!==undefined&&p.stock!==null&&Number(p.stock)>0&&Number(p.stock)<=5;content=storeLoading&&!p?<main className="page"><p>Loading product…</p></main>:p?<main className={"page product-detail"+(productImageUrls(p).length?" has-photo":"")}><ProductGallery product={p}/><div><p className="eyebrow">{[p.department,p.category].filter(Boolean).join(' · ')||'COLLECTION'}</p><h1>{p.name}</h1><p className="price big">{money(p.price)} {p.compare_at_price>p.price&&<del>{money(p.compare_at_price)}</del>}</p><p>{p.description}</p>{p.fabric_care&&<p className="muted small">{p.fabric_care}</p>}{outOfStock&&<p className="payment-status rejected">Out of Stock</p>}{lowStock&&<p className="muted small">Only {p.stock} left in stock</p>}{(p.sizes||[]).length>0&&<label>Choose size <select id="product-size" value={detailSize} onChange={e=>setDetailSize(e.target.value)}><option value="">Select size</option>{(p.sizes||[]).map(s=><option key={s} value={s}>{s}</option>)}</select></label>}<div className="product-actions"><button className="btn" disabled={outOfStock} onClick={()=>{if(!detailSize&&(p.sizes||[]).length>0)return notify('Please select a size');buyNow(p,detailSize)}}>BUY NOW</button><button className="btn btn-outline" disabled={outOfStock} onClick={()=>{if(!detailSize&&(p.sizes||[]).length>0)return notify('Please select a size');add(p,detailSize)}}>ADD TO MY CART</button></div></div></main>:<main className="page empty"><p>This product is sold out or no longer available.</p><button className="btn" onClick={()=>go('/shop')}>BROWSE SHOP</button></main>}
- else if(route==='/cart'||route==='/bag')content=<main className="page"><SectionTitle eyebrow="YOUR SELECTION" title="My Cart"/>{cart.length?<div className="bag-layout"><div>{cartItems.map(x=>{const maxForItem=maxPurchasableQty(x);const unavailable=supabaseConfigured&&!storeLoading&&(x.active!==true||!Number.isFinite(Number(x.price))||maxForItem<=0);return <div className="bag-row" key={x.key}>{x.image_url&&<img src={x.image_url} alt={x.name} onError={removeUnavailableProductImage}/>}<div className="grow"><b>{x.name}</b><p className="muted">{x.size}</p><p>{money(x.price)}</p>{unavailable&&<p className="muted small">Currently unavailable or out of stock — please remove this item.</p>}<div className="qty"><button aria-label={`Decrease quantity for ${x.name}`} disabled={x.qty<=1} onClick={()=>qty(x.key,x.qty-1)}>−</button><span>{x.qty}</span><button aria-label={`Increase quantity for ${x.name}`} disabled={unavailable||x.qty>=maxForItem} onClick={()=>qty(x.key,x.qty+1)}>+</button><button className="link" onClick={()=>remove(x.key)}>Remove</button></div></div><b>{money(x.price*x.qty)}</b></div>})}</div><aside className="summary"><h3>Order Summary</h3><p>Subtotal <b>{money(subtotal)}</b></p><p>Home Delivery <b>{money(HOME_DELIVERY_FEE)}</b></p><hr/><p>Final Total <b>{money(subtotal+HOME_DELIVERY_FEE)}</b></p><button className="btn" onClick={()=>{setBuyNowItem(null);setCheckoutError('');go('/checkout')}}>CONTINUE TO CHECKOUT</button><p className="muted small">You can place the order as a guest. No account is required.</p></aside></div>:<div className="empty"><h2>Your cart is waiting</h2><p>Explore our collections and find something lovely.</p><button className="btn" onClick={()=>go('/shop')}>EXPLORE COLLECTION</button></div>}</main>;
- else if(route==='/checkout')content=<main className="page narrow"><SectionTitle eyebrow="ALMOST YOURS" title="Checkout"/><p className="muted">Home Delivery is ₹50. Enter your delivery details and choose UPI, QR, Cash on Delivery or Pay at Store.</p><form className="form" noValidate onSubmit={placeOrder}>{checkoutError&&<div className="checkout-error" role="alert">{checkoutError}</div>}<div className="form-grid"><label>Full name<input required maxLength="100" autoComplete="name" value={checkout.name} onChange={e=>{setCheckout({...checkout,name:e.target.value});setCheckoutError('')}}/></label><label>Mobile number<input required inputMode="tel" autoComplete="tel" value={checkout.phone} onChange={e=>{setCheckout({...checkout,phone:e.target.value});setCheckoutError('')}}/></label></div><label>Full delivery address<textarea required autoComplete="street-address" value={checkout.address} onChange={e=>{setCheckout({...checkout,address:e.target.value});setCheckoutError('')}}/></label><div className="form-grid"><label>City<input required autoComplete="address-level2" value={checkout.city} onChange={e=>{setCheckout({...checkout,city:e.target.value});setCheckoutError('')}}/></label><label>State<input required autoComplete="address-level1" value={checkout.state} onChange={e=>{setCheckout({...checkout,state:e.target.value});setCheckoutError('')}}/></label><label>PIN code<input required inputMode="numeric" maxLength="6" pattern="[0-9]{6}" autoComplete="postal-code" value={checkout.pincode} onChange={e=>{setCheckout({...checkout,pincode:e.target.value.replace(/\D/g,'').slice(0,6)});setCheckoutError('')}}/></label></div><label>Payment option<select required value={checkout.payment_method} onChange={e=>{setCheckout({...checkout,payment_method:e.target.value});setCheckoutError('')}}>{paymentMethods.map(method=><option key={method} value={method}>{PAYMENT_METHOD_LABELS[method]}</option>)}</select></label>{checkout.payment_method==='upi'&&<div className="payment-details"><h3>UPI Payment</h3>{settings.upi_id?<><p>UPI ID: <b>{settings.upi_id}</b></p>{settings.upi_payee_name&&<p>Payee: {settings.upi_payee_name}</p>}<p className="muted">Complete the payment in your UPI app, then submit the UTR after order placement. Payment remains pending until the store confirms it.</p></>:<p className="muted">UPI payment is not configured by the store yet.</p>}</div>}{checkout.payment_method==='cash_on_delivery'&&<div className="payment-details"><h3>Cash on Delivery</h3><p className="muted">Pay in cash when your order is delivered. Your final total includes the ₹50 Home Delivery fee.</p></div>}{checkout.payment_method==='pay_at_store'&&<div className="payment-details"><h3>Pay at Store</h3><p className="muted">Your order remains unpaid until store staff confirms receipt. This payment option does not change the delivery details or delivery fee.</p></div>}{checkout.payment_method==='upi_qr'&&<div className="payment-details"><h3>QR Code Payment</h3>{settings.upi_qr_image_url?<img className="upi-qr" src={settings.upi_qr_image_url} alt="Store UPI QR code"/>:<p className="muted">QR payment is not configured by the store yet.</p>}<p>{settings.upi_payee_name&&<>Payee: <b>{settings.upi_payee_name}</b><br/></>}{settings.upi_id&&<>UPI ID: <b>{settings.upi_id}</b></>}</p><p className="muted">Payment remains pending until confirmed by the store.</p></div>}<div className="summary"><h3>Order Summary</h3>{checkoutItems.map(item=><p key={item.key}><span>{item.name}{item.size?` (${item.size})`:''} × {item.qty}</span><b>{money(item.price*item.qty)}</b></p>)}<p>Subtotal <b>{money(checkoutSubtotal)}</b></p><p>Home Delivery <b>{money(checkoutDeliveryFee)}</b></p><hr/><p>Final Total <b>{money(checkoutSubtotal+checkoutDeliveryFee)}</b></p><p className="muted small">No delivery-method setup is required.</p></div><button type="submit" className="btn" disabled={placingOrder||busy||(!(buyNowItem||cart.length))}>{placingOrder||busy?'PLACING ORDER…':'PLACE ORDER'}</button></form></main>;
+ else if(route.startsWith('/product/')){const p=selected||activeProducts.find(x=>x.slug===route.split('/')[2]||x.id===route.split('/')[2]);const outOfStock=p&&p.stock!==undefined&&p.stock!==null&&Number(p.stock)<=0;const lowStock=p&&p.stock!==undefined&&p.stock!==null&&Number(p.stock)>0&&Number(p.stock)<=5;const pAges=parseUniqueList(p?.age_options||[]);const pSizes=parseUniqueList(p?.sizes||[]);const pDelConfigured=isDeliveryChargeConfigured(p);const pDelivery=pDelConfigured?Number(p.delivery_charge):Number.NaN;content=storeLoading&&!p?<main className="page"><p>Loading product…</p></main>:p?<main className={"page product-detail"+(productImageUrls(p).length?" has-photo":"")}><ProductGallery product={p}/><div><p className="eyebrow">{[p.department,p.category].filter(Boolean).join(' · ')||'COLLECTION'}</p><h1>{p.name}</h1><p className="price big">{money(p.price)} {p.compare_at_price>p.price&&<del>{money(p.compare_at_price)}</del>}</p><p className="muted small">Delivery charge: <b>{pDelConfigured?(pDelivery===0?'Free (₹0)':money(pDelivery)):'Not configured yet by Admin'}</b>{pDelConfigured?' · Charged once per distinct product':''}</p><p>{p.description}</p>{p.fabric_care&&<p className="muted small">{p.fabric_care}</p>}{outOfStock&&<p className="payment-status rejected">Out of Stock</p>}{lowStock&&<p className="muted small">Only {p.stock} left in stock</p>}{pAges.length>0&&<label>Choose age <select id="product-age" value={detailAge} onChange={e=>setDetailAge(e.target.value)}><option value="">Select age</option>{pAges.map(a=><option key={a} value={a}>{a}</option>)}</select></label>}{pSizes.length>0&&<label>Choose size <select id="product-size" value={detailSize} onChange={e=>setDetailSize(e.target.value)}><option value="">Select size</option>{pSizes.map(s=><option key={s} value={s}>{s}</option>)}</select></label>}<div className="product-actions"><button className="btn" disabled={outOfStock} onClick={()=>{if(!detailAge&&pAges.length>0)return notify('Please select an age');if(!detailSize&&pSizes.length>0)return notify('Please select a size');buyNow(p,detailSize,detailAge)}}>BUY NOW</button><button className="btn btn-outline" disabled={outOfStock} onClick={()=>{if(!detailAge&&pAges.length>0)return notify('Please select an age');if(!detailSize&&pSizes.length>0)return notify('Please select a size');add(p,detailSize,detailAge)}}>ADD TO MY CART</button></div></div></main>:<main className="page empty"><p>This product is sold out or no longer available.</p><button className="btn" onClick={()=>go('/shop')}>BROWSE SHOP</button></main>}
+ else if(route==='/cart'||route==='/bag')content=<main className="page"><SectionTitle eyebrow="YOUR SELECTION" title="My Cart"/>{cart.length?<div className="bag-layout"><div>{cartItems.map(x=>{const maxForItem=maxPurchasableQty(x);const unavailable=supabaseConfigured&&!storeLoading&&(x.active!==true||!Number.isFinite(Number(x.price))||maxForItem<=0);const variantLabel=[x.size,x.age].filter(Boolean).join(' · ');const itemDelConfigured=isDeliveryChargeConfigured(x);const itemDel=itemDelConfigured?Number(x.delivery_charge):Number.NaN;return <div className="bag-row" key={x.key}>{x.image_url&&<img src={x.image_url} alt={x.name} onError={removeUnavailableProductImage}/>}<div className="grow"><b>{x.name}</b>{variantLabel&&<p className="muted">{variantLabel}</p>}<p>{money(x.price)} <span className="muted small">· Delivery: {itemDelConfigured?(itemDel===0?'Free (₹0)':`${money(itemDel)} (once per product)`):'Not configured by store'}</span></p>{unavailable&&<p className="muted small">Currently unavailable or out of stock — please remove this item.</p>}<div className="qty"><button aria-label={`Decrease quantity for ${x.name}`} disabled={x.qty<=1} onClick={()=>qty(x.key,x.qty-1)}>−</button><span>{x.qty}</span><button aria-label={`Increase quantity for ${x.name}`} disabled={unavailable||x.qty>=maxForItem} onClick={()=>qty(x.key,x.qty+1)}>+</button><button className="link" onClick={()=>remove(x.key)}>Remove</button></div></div><b>{money(x.price*x.qty)}</b></div>})}</div><aside className="summary"><h3>Order Summary</h3><p>Subtotal <b>{money(subtotal)}</b></p>{cartDeliveryBreakdown.map(d=><p key={d.product_id} className="muted small"><span>Delivery · {d.name}</span><span>{d.delivery_charge===0?'Free (₹0)':money(d.delivery_charge)}</span></p>)}<p>Delivery Charges <b>{cartDeliveryMissing.length?'Not configured':cartDeliveryFee===0?'Free (₹0)':money(cartDeliveryFee)}</b></p><hr/><p>Final Total <b>{cartDeliveryMissing.length?'Unavailable':money(subtotal+cartDeliveryFee)}</b></p>{cartDeliveryMissing.length>0&&<div className="checkout-error" role="alert">Delivery charge has not been configured by the store for {cartDeliveryMissing.join(', ')}. Checkout cannot proceed until configured.</div>}<button className="btn" disabled={cartDeliveryMissing.length>0} onClick={()=>{setBuyNowItem(null);setCheckoutError('');if(!isLoggedIn)setPostAuthRedirect('/checkout');go('/checkout')}}>CONTINUE TO CHECKOUT</button><p className="muted small">{isLoggedIn?'Signed in and ready to check out.':'Login or create an account is required at the next step (your cart will be preserved).'}</p></aside></div>:<div className="empty"><h2>Your cart is waiting</h2><p>Explore our collections and find something lovely.</p><button className="btn" onClick={()=>go('/shop')}>EXPLORE COLLECTION</button></div>}</main>;
+ else if(route==='/checkout')content=!authReady?<main className="page narrow"><p className="muted">Checking your account session…</p></main>:!isLoggedIn?<main className="page narrow empty"><SectionTitle eyebrow="CUSTOMER LOGIN REQUIRED" title="Login to Continue"/><p className="muted">Please log in or create a customer account before placing your order. Your cart items, selected sizes, and ages will stay preserved.</p><div className="product-actions" style={{justifyContent:'center'}}><button className="btn" onClick={()=>{setPostAuthRedirect('/checkout');setLoginMode('customer');go('/login')}}>LOGIN</button><button className="btn btn-outline" onClick={()=>{setPostAuthRedirect('/checkout');setLoginMode('register');go('/login')}}>CREATE ACCOUNT</button></div><button className="link" onClick={()=>go('/cart')}>Back to My Cart</button></main>:<main className="page narrow"><SectionTitle eyebrow="ALMOST YOURS" title="Checkout"/><p className="muted">Signed in as <b>{session.user.email}</b>. Product-wise delivery charges apply once per distinct product.</p><form className="form" noValidate onSubmit={placeOrder}>{checkoutError&&<div className="checkout-error" role="alert">{checkoutError}</div>}<div className="form-grid"><label>Full name<input required maxLength="100" autoComplete="name" value={checkout.name} onChange={e=>{setCheckout({...checkout,name:e.target.value});setCheckoutError('')}}/></label><label>Mobile number<input required inputMode="tel" autoComplete="tel" value={checkout.phone} onChange={e=>{setCheckout({...checkout,phone:e.target.value});setCheckoutError('')}}/></label></div><label>Full delivery address<textarea required autoComplete="street-address" value={checkout.address} onChange={e=>{setCheckout({...checkout,address:e.target.value});setCheckoutError('')}}/></label><div className="form-grid"><label>City<input required autoComplete="address-level2" value={checkout.city} onChange={e=>{setCheckout({...checkout,city:e.target.value});setCheckoutError('')}}/></label><label>State<input required autoComplete="address-level1" value={checkout.state} onChange={e=>{setCheckout({...checkout,state:e.target.value});setCheckoutError('')}}/></label><label>PIN code<input required inputMode="numeric" maxLength="6" pattern="[0-9]{6}" autoComplete="postal-code" value={checkout.pincode} onChange={e=>{setCheckout({...checkout,pincode:e.target.value.replace(/\D/g,'').slice(0,6)});setCheckoutError('')}}/></label></div><label>Payment option<select required value={checkout.payment_method} onChange={e=>{setCheckout({...checkout,payment_method:e.target.value});setCheckoutError('')}}>{paymentMethods.map(method=><option key={method} value={method}>{PAYMENT_METHOD_LABELS[method]}</option>)}</select></label>{checkout.payment_method==='upi'&&<div className="payment-details"><h3>UPI Payment</h3>{settings.upi_id?<><p>UPI ID: <b>{settings.upi_id}</b></p>{settings.upi_payee_name&&<p>Payee: {settings.upi_payee_name}</p>}<p className="muted">Complete the payment in your UPI app, then submit the UTR after order placement. Payment remains pending until the store confirms it.</p></>:<p className="muted">UPI payment is not configured by the store yet.</p>}</div>}{checkout.payment_method==='cash_on_delivery'&&<div className="payment-details"><h3>Cash on Delivery</h3><p className="muted">Pay in cash when your order is delivered. Your final total includes the configured delivery charges shown in Order Summary.</p></div>}{checkout.payment_method==='pay_at_store'&&<div className="payment-details"><h3>Pay at Store</h3><p className="muted">Your order remains unpaid until store staff confirms receipt. This payment option does not change your delivery details or delivery total.</p></div>}{checkout.payment_method==='upi_qr'&&<div className="payment-details"><h3>QR Code Payment</h3>{settings.upi_qr_image_url?<img className="upi-qr" src={settings.upi_qr_image_url} alt="Store UPI QR code"/>:<p className="muted">QR payment is not configured by the store yet.</p>}<p>{settings.upi_payee_name&&<>Payee: <b>{settings.upi_payee_name}</b><br/></>}{settings.upi_id&&<>UPI ID: <b>{settings.upi_id}</b></>}</p><p className="muted">Payment remains pending until confirmed by the store.</p></div>}<div className="summary"><h3>Order Summary</h3>{checkoutItems.map(item=><p key={item.key}><span>{item.name}{formatItemVariant(item)} × {item.qty}</span><b>{money(item.price*item.qty)}</b></p>)}<p>Subtotal <b>{money(checkoutSubtotal)}</b></p>{checkoutDeliveryBreakdown.map(d=><p key={d.product_id} className="muted small"><span>Delivery · {d.name}</span><span>{d.delivery_charge===0?'Free (₹0)':money(d.delivery_charge)}</span></p>)}<p>Delivery Charges <b>{checkoutDeliveryMissing.length?'Not configured':checkoutDeliveryFee===0?'Free (₹0)':money(checkoutDeliveryFee)}</b></p><hr/><p>Final Total <b>{checkoutDeliveryMissing.length||!Number.isFinite(checkoutSubtotal)?'Unavailable':money(checkoutSubtotal+checkoutDeliveryFee)}</b></p><p className="muted small">Delivery charge applies once per distinct product regardless of quantity.</p></div><button type="submit" className="btn" disabled={placingOrder||busy||checkoutDeliveryMissing.length>0||(!(buyNowItem||cart.length))}>{placingOrder||busy?'PLACING ORDER…':'PLACE ORDER'}</button></form></main>;
  else if(route==='/order-confirmation')content=(
   <main className="page narrow empty">
    <div className="success-mark">✓</div>
@@ -670,8 +953,12 @@ function App(){
    <h2 className="order-ref">{notice}</h2>
    <div className="summary">
     <h3>Order Summary</h3>
-    <p>Subtotal <b>{money(confirmationOrder.subtotal ?? (Number(confirmationOrder.total) - HOME_DELIVERY_FEE))}</b></p>
-    <p>Home Delivery <b>{money(confirmationOrder.delivery_fee ?? HOME_DELIVERY_FEE)}</b></p>
+    {confirmationOrder.status&&<p>Order Status <b>{confirmationOrder.status}</b></p>}
+    {confirmationOrder.customer_name&&<p>Customer <b>{confirmationOrder.customer_name} ({confirmationOrder.customer_phone})</b></p>}
+    {confirmationOrder.delivery_address&&<p className="muted small">Delivery Address: {confirmationOrder.delivery_address}</p>}
+    {(confirmationOrder.items||[]).length>0&&<div className="order-item-list">{confirmationOrder.items.map((item,idx)=><div className="order-item-chip" key={`${item.product_id||item.product_name}-${idx}`}>{productImageUrlFromSource(item.product_image_url)&&<img className="order-item-thumb" src={productImageUrlFromSource(item.product_image_url)} alt={item.product_name} onError={removeUnavailableProductImage}/>}<div className="grow"><b>{item.product_name}{formatItemVariant(item)}</b><small className="muted">Qty: {item.quantity} × {money(item.unit_price)}{Number(item.delivery_charge||0)>0?` · Del: ${money(item.delivery_charge)}`:''}</small></div><b>{money(item.line_total??(Number(item.unit_price)*Number(item.quantity)))}</b></div>)}</div>}
+    <p>Subtotal <b>{money(confirmationOrder.subtotal ?? (Number(confirmationOrder.total) - Number(confirmationOrder.delivery_fee ?? 0)))}</b></p>
+    <p>Delivery Charges <b>{Number(confirmationOrder.delivery_fee ?? 0)===0?'Free (₹0)':money(confirmationOrder.delivery_fee ?? 0)}</b></p>
     <hr/>
     <p>Final Total <b>{money(confirmationOrder.total)}</b></p>
    </div>
@@ -700,7 +987,7 @@ function App(){
  else if(route==='/track'){
   const guestCanCancel=trackingOrder&&['pending','confirmed','packed'].includes(trackingOrder.status)&&!(trackingOrder.cancellation_requests||[]).some(r=>r.status==='pending');
   const guestCanExchange=trackingOrder&&trackingOrder.status==='delivered'&&!(trackingOrder.exchange_requests||[]).some(r=>r.status==='pending');
-  content=<main className="page narrow"><SectionTitle eyebrow="ORDER UPDATES" title="Track Your Order"/><form className="form" onSubmit={track}><label>Order reference<input required value={trackingRef} onChange={e=>setTrackingRef(e.target.value)} placeholder="BP-2026-…"/></label><label>Phone number used at checkout<input required value={trackingPhone} onChange={e=>setTrackingPhone(e.target.value)}/></label><button className="btn" disabled={busy}>{busy?'VERIFYING…':supabase?'SEND VERIFICATION CODE':'FIND ORDER'}</button></form>{otpSent&&supabase&&<form className="form" onSubmit={verifyOtp}><label>Verification code<input value={otp} onChange={e=>setOtp(e.target.value)} required maxLength="8"/></label><button className="btn" disabled={busy}>{busy?'CHECKING…':'VERIFY & VIEW ORDER'}</button></form>}{trackingOrder&&<div className="tracking-card"><h2>{trackingOrder.order_reference||trackingOrder.orderNumber}</h2><p>Status: <b>{trackingOrder.status}</b></p>{trackingOrder.subtotal!==undefined&&<p>Subtotal: {money(trackingOrder.subtotal)} · Delivery: {money(trackingOrder.delivery_fee??HOME_DELIVERY_FEE)}</p>}<p>Total: <b>{money(trackingOrder.total)}</b></p><p>Placed: {new Date(trackingOrder.created_at||trackingOrder.orderDate).toLocaleString()}</p>{(trackingOrder.items||[]).length>0&&<p className="muted small">{trackingOrder.items.map(i=>`${i.product_name}${i.size?` (${i.size})`:''} × ${i.quantity}`).join(' · ')}</p>}{trackingOrder.tracking_number&&<p>Courier: {trackingOrder.carrier||'Courier'} · Tracking: {trackingOrder.tracking_number}</p>}{trackingOrder.estimated_delivery&&<p>Estimated delivery: {trackingOrder.estimated_delivery}</p>}{(trackingOrder.order_events||[]).length>0&&<div className="muted small">{trackingOrder.order_events.map((ev,idx)=><p key={idx}>{new Date(ev.created_at).toLocaleString()} — <b>{ev.status}</b>{ev.note?` (${ev.note})`:''}</p>)}</div>}{['upi','upi_qr'].includes(trackingOrder.payment_method)&&<div className="payment-status-card"><h3>UPI Payment</h3>{trackingOrder.payment?.status==='verified'?<p className="payment-status verified">Payment Verified</p>:trackingOrder.payment?.status==='pending_verification'?<p className="payment-status pending">Payment Pending Verification (UTR: {trackingOrder.payment.utr})</p>:<>
+  content=<main className="page narrow"><SectionTitle eyebrow="ORDER UPDATES" title="Track Your Order"/><form className="form" onSubmit={track}><label>Order reference<input required value={trackingRef} onChange={e=>setTrackingRef(e.target.value)} placeholder="BP-2026-…"/></label><label>Phone number used at checkout<input required value={trackingPhone} onChange={e=>setTrackingPhone(e.target.value)}/></label><button className="btn" disabled={busy}>{busy?'VERIFYING…':supabase?'SEND VERIFICATION CODE':'FIND ORDER'}</button></form>{otpSent&&supabase&&<form className="form" onSubmit={verifyOtp}><label>Verification code<input value={otp} onChange={e=>setOtp(e.target.value)} required maxLength="8"/></label><button className="btn" disabled={busy}>{busy?'CHECKING…':'VERIFY & VIEW ORDER'}</button></form>}{trackingOrder&&<div className="tracking-card"><h2>{trackingOrder.order_reference||trackingOrder.orderNumber}</h2><p>Status: <b>{trackingOrder.status}</b></p>{trackingOrder.subtotal!==undefined&&<p>Subtotal: {money(trackingOrder.subtotal)} · Delivery: {money(trackingOrder.delivery_fee??0)}</p>}<p>Total: <b>{money(trackingOrder.total)}</b></p><p>Placed: {new Date(trackingOrder.created_at||trackingOrder.orderDate).toLocaleString()}</p>{(trackingOrder.items||[]).length>0&&<div className="order-item-list">{trackingOrder.items.map((i,idx)=><div className="order-item-chip" key={`${i.product_name}-${idx}`}>{productImageUrlFromSource(i.product_image_url)&&<img className="order-item-thumb" src={productImageUrlFromSource(i.product_image_url)} alt={i.product_name} onError={removeUnavailableProductImage}/>}<div className="grow"><b>{i.product_name}{formatItemVariant(i)}</b><small className="muted">Qty: {i.quantity} × {money(i.unit_price)}{i.delivery_charge!=null?` · Del: ${money(i.delivery_charge)}`:''}</small></div><b>{money(i.line_total??(Number(i.unit_price)*Number(i.quantity)))}</b></div>)}</div>}{trackingOrder.tracking_number&&<p>Courier: {trackingOrder.carrier||'Courier'} · Tracking: {trackingOrder.tracking_number}</p>}{trackingOrder.estimated_delivery&&<p>Estimated delivery: {trackingOrder.estimated_delivery}</p>}{(trackingOrder.order_events||[]).length>0&&<div className="muted small">{trackingOrder.order_events.map((ev,idx)=><p key={idx}>{new Date(ev.created_at).toLocaleString()} — <b>{ev.status}</b>{ev.note?` (${ev.note})`:''}</p>)}</div>}{['upi','upi_qr'].includes(trackingOrder.payment_method)&&<div className="payment-status-card"><h3>UPI Payment</h3>{trackingOrder.payment?.status==='verified'?<p className="payment-status verified">Payment Verified</p>:trackingOrder.payment?.status==='pending_verification'?<p className="payment-status pending">Payment Pending Verification (UTR: {trackingOrder.payment.utr})</p>:<>
    {trackingOrder.payment?.status==='rejected'&&<p className="payment-status rejected">Payment Rejected — submit a valid UTR after contacting the store.{trackingOrder.payment.admin_note?` Note: ${trackingOrder.payment.admin_note}`:''}</p>}
    <form className="form" onSubmit={submitGuestUpiUtr}><label>UTR / UPI Transaction Reference ID<input required value={upiUtr} onChange={e=>setUpiUtr(e.target.value)} maxLength="50" autoComplete="off"/></label><button className="btn" disabled={busy}>{busy?'SUBMITTING…':'SUBMIT UTR'}</button></form>
   </>}</div>}{trackingOrder.payment_method==='cash_on_delivery'&&<p className="payment-status">Cash on Delivery</p>}{trackingOrder.payment_method==='pay_at_store'&&<p className="payment-status">Pay at Store</p>}
@@ -708,14 +995,201 @@ function App(){
   {(trackingOrder.exchange_requests||[]).map(r=><p className="muted small" key={r.id}>Exchange request: <b>{r.status}</b> — {r.reason}{r.admin_note?` (${r.admin_note})`:''}</p>)}
   {(guestCanCancel||guestCanExchange)&&<><h3>Request cancellation or exchange</h3><form className="form" onSubmit={requestChange}><select value={requestForm.type} onChange={e=>setRequestForm({...requestForm,type:e.target.value})}>{guestCanCancel&&<option value="cancellation">Cancellation request</option>}{guestCanExchange&&<option value="exchange">Exchange request</option>}</select><textarea required placeholder="Tell us why…" value={requestForm.reason} onChange={e=>setRequestForm({...requestForm,reason:e.target.value})}/><button className="btn" disabled={busy}>{busy?'SUBMITTING…':'SUBMIT REQUEST'}</button></form></>}</div>}</main>;
  }
- else if(route==='/login')content=<main className="page narrow"><SectionTitle eyebrow="WELCOME BACK" title="Customer Account"/><p className="muted">Sign in or create an account to view your order history. Guest checkout remains available.</p><form className="form" onSubmit={loginMode==='register'?signUp:signIn}>{loginMode==='register'&&<label>Full name<input value={checkout.name} onChange={e=>setCheckout({...checkout,name:e.target.value})} required/></label>}<label>Email<input type="email" required value={authEmail} onChange={e=>setAuthEmail(e.target.value)}/></label><label>Password<input type="password" minLength="8" required value={authPassword} onChange={e=>setAuthPassword(e.target.value)}/></label><button className="btn" disabled={busy}>{busy?'PLEASE WAIT…':loginMode==='register'?'CREATE CUSTOMER ACCOUNT':'SIGN IN'}</button></form><button className="link" onClick={()=>setLoginMode(loginMode==='register'?'customer':'register')}>{loginMode==='register'?'Already registered? Sign in':'New customer? Create an account'}</button></main>;
- else if(route==='/account')content=isLoggedIn?<main className="page"><SectionTitle eyebrow="YOUR ACCOUNT" title="My Orders"/><p>{session.user.email}</p><button className="btn btn-outline" onClick={signOut}>SIGN OUT</button><AccountOrders supabase={supabase} session={session} notify={notify}/></main>:<main className="page narrow"><p>Please sign in to view your order history.</p><button className="btn" onClick={()=>go('/login')}>SIGN IN</button></main>;
+ else if(route==='/login')content=<main className="page narrow"><SectionTitle eyebrow="WELCOME BACK" title="Customer Account"/><p className="muted">{postAuthRedirect==='/checkout'?'Sign in or create an account to continue to checkout. Your cart items are preserved.':'Sign in or create an account to place new orders and view your order history.'}</p><form className="form" onSubmit={loginMode==='register'?signUp:signIn}>{loginMode==='register'&&<label>Full name<input value={checkout.name} onChange={e=>setCheckout({...checkout,name:e.target.value})} required/></label>}<label>Email<input type="email" required value={authEmail} onChange={e=>setAuthEmail(e.target.value)}/></label><label>Password<input type="password" minLength="8" required value={authPassword} onChange={e=>setAuthPassword(e.target.value)}/></label><button className="btn" disabled={busy}>{busy?'PLEASE WAIT…':loginMode==='register'?'CREATE CUSTOMER ACCOUNT':'SIGN IN'}</button></form><button className="link" onClick={()=>setLoginMode(loginMode==='register'?'customer':'register')}>{loginMode==='register'?'Already registered? Sign in':'New customer? Create an account'}</button></main>;
+ else if(route==='/account')content=!authReady?<main className="page narrow"><p className="muted">Checking your account session…</p></main>:isLoggedIn?<main className="page"><SectionTitle eyebrow="YOUR ACCOUNT" title="My Orders"/><p>{session.user.email}</p><button className="btn btn-outline" onClick={signOut}>SIGN OUT</button><AccountOrders supabase={supabase} session={session} notify={notify}/></main>:<main className="page narrow"><p>Please sign in to view your order history.</p><button className="btn" onClick={()=>go('/login')}>SIGN IN</button></main>;
  else if(route==='/admin/login')content=<main className="page narrow"><SectionTitle eyebrow="STAFF ACCESS" title="Administrator Login"/><p className="muted">Administrator access requires a configured Supabase account with the admin role.</p><form className="form" onSubmit={signIn}><label>Admin email<input type="email" required value={authEmail} onChange={e=>setAuthEmail(e.target.value)}/></label><label>Password<input type="password" required value={authPassword} onChange={e=>setAuthPassword(e.target.value)}/></label><button className="btn" disabled={busy}>{busy?'SIGNING IN…':'SECURE ADMIN SIGN IN'}</button></form></main>;
- else if(route.startsWith('/admin'))content=isAdmin?<main className="page"><SectionTitle eyebrow="STORE MANAGEMENT" title="Admin Dashboard"/><div className="admin-tabs"> {['overview','products','categories','delivery','orders','payments','customers','requests','notifications','settings'].map(t=><button key={t} className={adminTab===t?'active':''} onClick={()=>setAdminTab(t)}>{t.toUpperCase()}</button>)}</div>{adminTab==='overview'&&<div className="admin-stats"><div><b>{products.length}</b><span>Products</span></div><div><b>{orders.length}</b><span>Orders</span></div><div><b>{requestRows.length}</b><span>Requests</span></div></div>}{adminTab==='products'&&<><form className="form admin-form" onSubmit={saveProduct}><h3>Add Product</h3><label>Product name<input value={newProduct.name} onChange={e=>setNewProduct({...newProduct,name:e.target.value})} required/></label> <label>Department<select required value={newProduct.department} onChange={e=>setNewProduct({...newProduct,department:e.target.value,category_id:''})}><option value="women">Women</option><option value="men">Men</option><option value="kids">Kids</option></select></label><label>Category<select required value={newProduct.category_id} onChange={e=>setNewProduct({...newProduct,category_id:e.target.value})}><option value="">Select category</option>{categoriesForDepartment(newProduct.department).map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label><div className="form-grid"><label>Price (INR)<input type="number" min="1" value={newProduct.price} onChange={e=>setNewProduct({...newProduct,price:e.target.value})} required/></label><label>Compare-at price<input type="number" min="0" value={newProduct.compare_at_price} onChange={e=>setNewProduct({...newProduct,compare_at_price:e.target.value})}/></label><label>Stock quantity<input type="number" min="0" step="1" value={newProduct.stock} onChange={e=>setNewProduct({...newProduct,stock:e.target.value})} required/></label></div><label>Sizes (comma separated)<input value={newProduct.sizes} onChange={e=>setNewProduct({...newProduct,sizes:e.target.value})}/></label><label>Description<textarea value={newProduct.description} onChange={e=>setNewProduct({...newProduct,description:e.target.value})}/></label> <label>Upload product images (JPEG/PNG/WebP, max 5MB)<input type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={e=>{const files=Array.from(e.target.files||[]);setNewProductFiles(files);setNewProductPrimary(0)}}/></label>{newProductFiles.length>0&&<div className="admin-image-editor"><div className="admin-image-grid">{newProductFiles.map((file,index)=><div key={`${file.name}-${index}`}><img src={URL.createObjectURL(file)} alt={`Product preview ${index+1}`}/><button type="button" className="link" onClick={()=>setNewProductPrimary(index)}>{newProductPrimary===index?'Main image':'Set as main'}</button><button type="button" className="link" onClick={()=>{setNewProductFiles(files=>files.filter((_,i)=>i!==index));if(newProductPrimary===index)setNewProductPrimary(0);else if(newProductPrimary>index)setNewProductPrimary(v=>v-1)}}>Remove</button></div>)}</div></div>}<label className="check"><input type="checkbox" checked={newProduct.featured} onChange={e=>setNewProduct({...newProduct,featured:e.target.checked})}/> Featured product</label><label className="check"><input type="checkbox" checked={newProduct.active} onChange={e=>setNewProduct({...newProduct,active:e.target.checked})}/> Active (visible to customers)</label><button className="btn" disabled={busy}>{busy?'SAVING…':'SAVE PRODUCT'}</button></form><div className="admin-list"> {products.map(p=><div key={p.id} className={`admin-product-row${p.stock!==undefined&&Number(p.stock)<=0?' sold-out':''}`}>{productImageUrl(p)&&<img src={productImageUrl(p)} alt={p.name} onError={removeUnavailableProductImage}/>}<span>{p.name}<small>{[p.department,p.category].filter(Boolean).join(' / ')} · {money(p.price)} · Stock: {p.stock??'N/A'} · {p.active===false?'Inactive':'Active'}{p.featured?' · Featured':''} · Sizes: {(p.sizes||[]).join(', ')||'No sizes listed'}</small></span><label>Upload more images<input type="file" accept="image/jpeg,image/png,image/webp" multiple aria-label={`Upload images for ${p.name}`} onChange={e=>{const files=Array.from(e.target.files||[]);addProductImages(p,files);e.target.value=''}}/></label><div className="admin-product-images">{(p.images||[]).map(image=><div key={image.id||image.url}><img src={productImageUrlFromSource(image.url)} alt={`${p.name} gallery`} onError={removeUnavailableProductImage}/><button type="button" className="link" onClick={()=>setPrimaryProductImage(p,image)}>{p.image_url===image.url?'Main image':'Set main'}</button><button type="button" className="link" onClick={()=>removeExistingProductImage(p,image)}>Remove</button></div>)}</div><button type="button" className="link" onClick={()=>updateProductStock(p)}>Stock</button><button type="button" className="link" onClick={()=>toggleProductActive(p)}>{p.active===false?'Activate':'Deactivate'}</button><button type="button" className="link" onClick={()=>toggleProductFeatured(p)}>{p.featured?'Unfeature':'Feature'}</button><button type="button" className="link" onClick={()=>editProduct(p)}>Edit</button><button type="button" className="link" onClick={()=>deleteProduct(p.id)}>Delete</button></div>)}</div></>}{adminTab==='categories'&&<div className="admin-list"><h3>Categories</h3><form className="form" onSubmit={async e=>{e.preventDefault();const fd=new FormData(e.currentTarget);const catName=String(fd.get('name')||'').trim();const dept=String(fd.get('department')||'women');const row={name:catName,slug:slugify(catName),department:dept,active:true};try{if(!supabase)throw new Error('Category creation requires Supabase configuration.');const {data:created,error}=await supabase.from('categories').insert(row).select().single();if(error)throw error;setCategories(old=>[...old,created]);e.currentTarget.reset();notify('Category added')}catch(err){notify(err.message)}}}><label>Category name<input name="name" required/></label><label>Department<select name="department"><option value="women">Women</option><option value="men">Men</option><option value="kids">Kids</option></select></label><button className="btn">ADD CATEGORY</button></form>{categories.map(c=><div key={c.id||c.slug}><span><b>{c.name}</b><small>{c.department} · {c.active===false?'Inactive':'Active'}</small></span>{isUuid(c.id)&&<><button type="button" className="link" onClick={async()=>{const {data,error}=await supabase.from('categories').update({active:c.active===false}).eq('id',c.id).select().single();if(error)notify(error.message);else{setCategories(old=>old.map(x=>x.id===c.id?data:x));notify(data.active?'Category activated':'Category deactivated')}}}>{c.active===false?'Activate':'Deactivate'}</button><button type="button" className="link" onClick={async()=>{if(!confirm('Delete this category?'))return;const {error}=await supabase.from('categories').delete().eq('id',c.id);if(error)notify(error.message);else{setCategories(old=>old.filter(x=>x.id!==c.id));notify('Category deleted')}}}>Delete</button></>}</div>)}</div>}{adminTab==='delivery'&&<div className="admin-list"><h3>Delivery methods</h3><p className="muted small">Storefront checkout uses a fixed ₹50 Home Delivery fee. Shipping methods below are retained for reference.</p><form className="form" onSubmit={async e=>{e.preventDefault();const fd=new FormData(e.currentTarget);const row={name:String(fd.get('name')||'').trim(),description:String(fd.get('description')||'').trim(),price:Number(fd.get('price')),free_above:fd.get('free_above')?Number(fd.get('free_above')):null,requires_address:fd.get('requires_address')==='yes',active:true};try{if(supabase){const {data:created,error}=await supabase.from('shipping_methods').insert(row).select().single();if(error)throw error;setShipping(old=>[...old,created])}else{setShipping(old=>[...old,{...row,id:uid()}])}e.currentTarget.reset();notify('Delivery method added')}catch(err){notify(err.message)}}}><label>Method name<input name="name" required/></label><label>Description<input name="description"/></label><label>Delivery fee<input type="number" min="0" name="price" defaultValue="50"/></label><label>Free delivery above (optional)<input type="number" min="0" name="free_above"/></label><label>Address required<select name="requires_address"><option value="yes">Yes</option><option value="no">No (pickup)</option></select></label><button className="btn">ADD DELIVERY METHOD</button></form>{shipping.map(s=><div key={s.id||s.name}><span>{s.name}<small>{money(s.price)} · {s.requires_address===false?'Pickup':'Address required'} · {s.active===false?'Inactive':'Active'}</small></span>{supabase&&isUuid(s.id)&&<button type="button" className="link" onClick={async()=>{const {data,error}=await supabase.from('shipping_methods').update({active:s.active===false}).eq('id',s.id).select().single();if(error)notify(error.message);else{setShipping(old=>old.map(x=>x.id===s.id?data:x));notify('Delivery method updated')}}}>{s.active===false?'Activate':'Deactivate'}</button>}</div>)}</div>} {adminTab==='orders'&&<AdminOrders supabase={supabase} notify={notify} onOrdersChanged={()=>{fetchOrders();loadStoreData()}}/>}{adminTab==='payments'&&<AdminPayments supabase={supabase} notify={notify} onPaymentsChanged={()=>{fetchOrders()}}/>}{adminTab==='customers'&&<AdminCustomers supabase={supabase}/>}{adminTab==='notifications'&&<AdminNotifications supabase={supabase} notify={notify}/>}{adminTab==='requests'&&<AdminRequests supabase={supabase} sendDecision={sendCancelDecision} notify={notify} onRequestsChanged={()=>{fetchOrders();fetchAdminRequests();loadStoreData()}}/>}{adminTab==='settings'&&<form className="form" onSubmit={async e=>{e.preventDefault();try{const payload={id:1,store_name:String(settings.store_name||'Bulli Pitta Bujji Pitta').trim(),whatsapp_number:String(settings.whatsapp_number||'').trim()||null,contact_email:String(settings.contact_email||'').trim()||null,store_address:String(settings.store_address||'').trim()||null,upi_id:String(settings.upi_id||'').trim()||null,upi_payee_name:String(settings.upi_payee_name||'').trim()||null,upi_qr_image_url:String(settings.upi_qr_image_url||'').trim()||null,qr_payments_enabled:Boolean(settings.qr_payments_enabled&&settings.upi_id&&settings.upi_qr_image_url),offer_enabled:Boolean(settings.offer_enabled),offer_threshold:Math.max(0,Number(settings.offer_threshold)||0),offer_text:String(settings.offer_text||'').trim()||null,admin_notification_email:String(settings.admin_notification_email||'').trim()||null,updated_at:new Date().toISOString()};if(supabase){const {data,error}=await supabase.from('store_settings').upsert(payload).select().single();if(error)throw error;if(data)setSettings(data)}else{writeDemo('settings',payload)}notify('Settings saved')}catch(err){notify(err.message)}}}><h3>Store Settings</h3><label>Store name<input value={settings.store_name||''} onChange={e=>setSettings({...settings,store_name:e.target.value})}/></label><label>WhatsApp number<input value={settings.whatsapp_number||''} onChange={e=>setSettings({...settings,whatsapp_number:e.target.value})}/></label><label>Contact email<input type="email" value={settings.contact_email||''} onChange={e=>setSettings({...settings,contact_email:e.target.value})}/></label> <label>Store address<input value={settings.store_address||''} onChange={e=>setSettings({...settings,store_address:e.target.value})}/></label><h3>UPI QR Payment Settings</h3><label>Store owner's UPI ID<input value={settings.upi_id||''} onChange={e=>setSettings({...settings,upi_id:e.target.value.trim(),qr_payments_enabled:!!e.target.value.trim()&&!!settings.upi_qr_image_url&&settings.qr_payments_enabled})}/></label><label>UPI payee / display name<input value={settings.upi_payee_name||''} onChange={e=>setSettings({...settings,upi_payee_name:e.target.value})}/></label><label>Upload owner UPI QR image<input type="file" accept="image/jpeg,image/png,image/webp" onChange={e=>uploadUpiQr(e.target.files?.[0])}/></label>{settings.upi_qr_image_url&&<img className="upi-qr settings-qr" src={settings.upi_qr_image_url} alt="Configured owner UPI QR"/>}<label className="check"><input type="checkbox" checked={!!settings.qr_payments_enabled} disabled={!settings.upi_id||!settings.upi_qr_image_url} onChange={e=>setSettings({...settings,qr_payments_enabled:e.target.checked})}/> Enable UPI QR payments</label><label>Admin notification email<input type="email" value={settings.admin_notification_email||''} onChange={e=>setSettings({...settings,admin_notification_email:e.target.value})}/></label><label className="check"><input type="checkbox" checked={!!settings.offer_enabled} onChange={e=>setSettings({...settings,offer_enabled:e.target.checked})}/> Enable offer notice</label><label>Offer threshold (INR)<input type="number" min="0" value={settings.offer_threshold||0} onChange={e=>setSettings({...settings,offer_threshold:Number(e.target.value)})}/></label><label>Offer text<input value={settings.offer_text||''} onChange={e=>setSettings({...settings,offer_text:e.target.value})}/></label><button className="btn">SAVE SETTINGS</button></form>}</main>:<main className="page narrow"><SectionTitle eyebrow="RESTRICTED AREA" title="Admin Access Required"/><p>Please sign in with an administrator account.</p><button className="btn" onClick={()=>go('/admin/login')}>ADMIN LOGIN</button></main>;
+ else if(route.startsWith('/admin'))content=isAdmin?<main className="page"><SectionTitle eyebrow="STORE MANAGEMENT" title="Admin Dashboard"/><div className="admin-tabs"> {['overview','products','categories','delivery','orders','payments','customers','requests','notifications','settings'].map(t=><button key={t} className={adminTab===t?'active':''} onClick={()=>setAdminTab(t)}>{t.toUpperCase()}</button>)}</div>{adminTab==='overview'&&<div className="admin-stats"><div><b>{products.length}</b><span>Products</span></div><div><b>{orders.length}</b><span>Orders</span></div><div><b>{requestRows.length}</b><span>Requests</span></div></div>}{adminTab==='products'&&(()=>{const selectedNewCategoryName=categoriesForDepartment(newProduct.department).find(c=>String(c.id)===String(newProduct.category_id))?.name||'';const adminSearchTerm=adminProductSearch.trim().toLowerCase();const adminFilteredProducts=products.filter(p=>(adminProductDept==='all'||normalizeDept(p.department)===adminProductDept)&&(!adminSearchTerm||p.name.toLowerCase().includes(adminSearchTerm)||String(p.category||'').toLowerCase().includes(adminSearchTerm)));return <>
+  <div className="admin-mode-switch">
+   <button type="button" className={productAdminMode==='single'?'btn':'btn btn-outline'} onClick={()=>setProductAdminMode('single')}>Add Single Product</button>
+   <button type="button" className={productAdminMode==='bulk'?'btn':'btn btn-outline'} onClick={()=>setProductAdminMode('bulk')}>Bulk Add Products (Up to {MAX_BULK_PRODUCTS})</button>
+  </div>
+  {productAdminMode==='single'&&<form className="form admin-form" onSubmit={saveProduct}>
+   <h3>Add Product</h3>
+   <label>Product name<input value={newProduct.name} onChange={e=>setNewProduct({...newProduct,name:e.target.value})} required/></label>
+   <label>Department<select required value={newProduct.department} onChange={e=>{const nextDept=e.target.value;setNewProduct({...newProduct,department:nextDept,category_id:'',sizes:defaultSizesForSelection(nextDept,''),age_options:nextDept==='kids'?KIDS_AGES.slice(0,3):[]})}}><option value="women">Women</option><option value="men">Men</option><option value="kids">Kids</option></select></label>
+   <label>Category<select required value={newProduct.category_id} onChange={e=>{const catId=e.target.value;const catName=categoriesForDepartment(newProduct.department).find(c=>String(c.id)===String(catId))?.name||'';const allowed=sizeOptionsForProduct(newProduct.department,catName);const kept=parseUniqueList(newProduct.sizes).filter(s=>allowed.includes(s));setNewProduct({...newProduct,category_id:catId,sizes:kept.length?kept:defaultSizesForSelection(newProduct.department,catName)})}}><option value="">Select category</option>{categoriesForDepartment(newProduct.department).map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+   <div className="form-grid">
+    <label>Price (INR)<input type="number" min="1" value={newProduct.price} onChange={e=>setNewProduct({...newProduct,price:e.target.value})} required/></label>
+    <label>Compare-at price<input type="number" min="0" value={newProduct.compare_at_price} onChange={e=>setNewProduct({...newProduct,compare_at_price:e.target.value})}/></label>
+    <label>Delivery Charge (INR)<input type="number" min="0" step="0.01" placeholder="Enter 0 or amount" value={newProduct.delivery_charge} onChange={e=>setNewProduct({...newProduct,delivery_charge:e.target.value})} required/></label>
+    <label>Stock quantity<select required value={newProduct.stock} onChange={e=>setNewProduct({...newProduct,stock:e.target.value})}><option value="">Select stock</option>{STOCK_OPTIONS.map(n=><option key={n} value={String(n)}>{n}</option>)}</select></label>
+   </div>
+   <ProductVariantPicker department={newProduct.department} categoryName={selectedNewCategoryName} sizes={newProduct.sizes} ageOptions={newProduct.age_options} onSizesChange={sizes=>setNewProduct(old=>({...old,sizes}))} onAgeOptionsChange={age_options=>setNewProduct(old=>({...old,age_options}))}/>
+   <label>Description<textarea value={newProduct.description} onChange={e=>setNewProduct({...newProduct,description:e.target.value})}/></label>
+   <label>Upload product images (JPEG/PNG/WebP, max 5MB)<input type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={e=>{const files=Array.from(e.target.files||[]);setNewProductFiles(files);setNewProductPrimary(0)}}/></label>
+   {newProductFiles.length>0&&<div className="admin-image-editor"><div className="admin-image-grid">{newProductFiles.map((file,index)=><div key={`${file.name}-${index}`}><img src={URL.createObjectURL(file)} alt={`Product preview ${index+1}`}/><button type="button" className="link" onClick={()=>setNewProductPrimary(index)}>{newProductPrimary===index?'Main image':'Set as main'}</button><button type="button" className="link" onClick={()=>{setNewProductFiles(files=>files.filter((_,i)=>i!==index));if(newProductPrimary===index)setNewProductPrimary(0);else if(newProductPrimary>index)setNewProductPrimary(v=>v-1)}}>Remove</button></div>)}</div></div>}
+   <label className="check"><input type="checkbox" checked={newProduct.featured} onChange={e=>setNewProduct({...newProduct,featured:e.target.checked})}/> Featured product</label>
+   <label className="check"><input type="checkbox" checked={newProduct.active} onChange={e=>setNewProduct({...newProduct,active:e.target.checked})}/> Active (visible to customers)</label>
+   <button className="btn" disabled={busy}>{busy?'SAVING…':'SAVE PRODUCT'}</button>
+  </form>}
+  {productAdminMode==='bulk'&&<form className="form admin-form bulk-form" noValidate onSubmit={saveBulkProducts}>
+   <div className="bulk-header">
+    <div><h3>Bulk Add Products ({bulkRows.length} / {MAX_BULK_PRODUCTS})</h3><p className="muted small">Each row validates and saves independently. Identical product names, prices, and descriptions are allowed.</p></div>
+    <button type="button" className="btn btn-outline" disabled={bulkBusy||bulkRows.length>=MAX_BULK_PRODUCTS} onClick={addBulkRow}>ADD ANOTHER PRODUCT</button>
+   </div>
+   {bulkSummary&&<div className="bulk-summary" role="status">{bulkSummary}</div>}
+   <div className="bulk-product-list">
+    {bulkRows.map((row,idx)=>{
+     const rowCategories=categoriesForDepartment(row.department);
+     const rowCatName=rowCategories.find(c=>String(c.id)===String(row.category_id))?.name||'';
+     return <div key={row.localId} className={`bulk-product-card${row.error?' has-error':''}`}>
+      <div className="bulk-card-head">
+       <b>Product #{idx+1}</b>
+       <button type="button" className="link" disabled={bulkBusy} onClick={()=>removeBulkRow(row.localId)}>{bulkRows.length>1?'Remove Product':'Clear Row'}</button>
+      </div>
+      {row.error&&<div className="checkout-error" role="alert">{row.error}</div>}
+      <div className="form-grid">
+       <label>Product name<input value={row.name} onChange={e=>updateBulkRow(row.localId,{name:e.target.value})}/></label>
+       <label>Department<select value={row.department} onChange={e=>{const nextDept=e.target.value;updateBulkRow(row.localId,{department:nextDept,category_id:'',sizes:defaultSizesForSelection(nextDept,''),age_options:nextDept==='kids'?KIDS_AGES.slice(0,3):[]})}}><option value="women">Women</option><option value="men">Men</option><option value="kids">Kids</option></select></label>
+       <label>Category<select value={row.category_id} onChange={e=>{const catId=e.target.value;const catName=rowCategories.find(c=>String(c.id)===String(catId))?.name||'';const allowed=sizeOptionsForProduct(row.department,catName);const kept=parseUniqueList(row.sizes).filter(s=>allowed.includes(s));updateBulkRow(row.localId,{category_id:catId,sizes:kept.length?kept:defaultSizesForSelection(row.department,catName)})}}><option value="">Select category</option>{rowCategories.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+      </div>
+      <div className="form-grid">
+       <label>Price (INR)<input type="number" min="1" value={row.price} onChange={e=>updateBulkRow(row.localId,{price:e.target.value})}/></label>
+       <label>Compare-at price<input type="number" min="0" value={row.compare_at_price} onChange={e=>updateBulkRow(row.localId,{compare_at_price:e.target.value})}/></label>
+       <label>Delivery Charge (INR)<input type="number" min="0" step="0.01" placeholder="Enter 0 or amount" value={row.delivery_charge} onChange={e=>updateBulkRow(row.localId,{delivery_charge:e.target.value})}/></label>
+       <label>Stock quantity<select required value={row.stock} onChange={e=>updateBulkRow(row.localId,{stock:e.target.value})}><option value="">Select stock</option>{STOCK_OPTIONS.map(n=><option key={n} value={String(n)}>{n}</option>)}</select></label>
+      </div>
+      <ProductVariantPicker department={row.department} categoryName={rowCatName} sizes={row.sizes} ageOptions={row.age_options} onSizesChange={sizes=>updateBulkRow(row.localId,{sizes})} onAgeOptionsChange={age_options=>updateBulkRow(row.localId,{age_options})}/>
+      <label>Description<textarea value={row.description} onChange={e=>updateBulkRow(row.localId,{description:e.target.value})}/></label>
+      <label>Upload product images (JPEG/PNG/WebP, max 5MB)<input type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={e=>{const files=Array.from(e.target.files||[]);updateBulkRow(row.localId,{files,primaryIndex:0})}}/></label>
+      {row.files.length>0&&<div className="admin-image-editor"><div className="admin-image-grid">{row.files.map((file,fIdx)=><div key={`${file.name}-${fIdx}`}><img src={URL.createObjectURL(file)} alt={`Row ${idx+1} preview ${fIdx+1}`}/><button type="button" className="link" onClick={()=>updateBulkRow(row.localId,{primaryIndex:fIdx})}>{row.primaryIndex===fIdx?'Main image':'Set as main'}</button><button type="button" className="link" onClick={()=>updateBulkRow(row.localId,old=>{const nextFiles=old.files.filter((_,i)=>i!==fIdx);let nextPrimary=old.primaryIndex;if(nextPrimary===fIdx)nextPrimary=0;else if(nextPrimary>fIdx)nextPrimary-=1;return {...old,files:nextFiles,primaryIndex:nextPrimary}})}>Remove</button></div>)}</div></div>}
+      <div className="bulk-checks">
+       <label className="check"><input type="checkbox" checked={row.featured} onChange={e=>updateBulkRow(row.localId,{featured:e.target.checked})}/> Featured product</label>
+       <label className="check"><input type="checkbox" checked={row.active} onChange={e=>updateBulkRow(row.localId,{active:e.target.checked})}/> Active (visible to customers)</label>
+      </div>
+     </div>;
+    })}
+   </div>
+   <div className="bulk-actions">
+    <button type="button" className="btn btn-outline" disabled={bulkBusy||bulkRows.length>=MAX_BULK_PRODUCTS} onClick={addBulkRow}>ADD ANOTHER PRODUCT ({bulkRows.length}/{MAX_BULK_PRODUCTS})</button>
+    <button type="submit" className="btn" disabled={bulkBusy||busy}>{bulkBusy?'SAVING PRODUCTS…':`SAVE ${bulkRows.length} PRODUCT${bulkRows.length===1?'':'S'}`}</button>
+   </div>
+  </form>}
+  <div className="admin-products-toolbar">
+   <h3>Products ({adminFilteredProducts.length} of {products.length})</h3>
+   <div className="filters">
+    <input value={adminProductSearch} onChange={e=>setAdminProductSearch(e.target.value)} placeholder="Filter admin products…"/>
+    <select value={adminProductDept} onChange={e=>setAdminProductDept(e.target.value)}><option value="all">All departments</option><option value="women">Women</option><option value="men">Men</option><option value="kids">Kids</option></select>
+   </div>
+  </div>
+  <div className="admin-list">
+   {adminFilteredProducts.map(p=>{
+    const isEditing=editingProductId===p.id&&editForm;
+    const isStockOpen=stockEditId===p.id;
+    const editCategories=isEditing?categoriesForDepartment(editForm.department):[];
+    const editCatName=isEditing?(editCategories.find(c=>String(c.id)===String(editForm.category_id))?.name||p.category||''):'';
+    const editStockNum=isEditing&&editForm.stock!==''?Number(editForm.stock):null;
+    const isCurrentlySoldOut=p.stock!==null&&p.stock!==undefined&&Number(p.stock)===0;
+    const editStockOptions=isCurrentlySoldOut||editStockNum===0?[0,...STOCK_OPTIONS]:STOCK_OPTIONS;
+    const quickStockOptions=[0,...STOCK_OPTIONS];
+    return <div key={p.id} className={`admin-product-row${p.stock!==undefined&&Number(p.stock)<=0?' sold-out':''}${isEditing?' is-editing':''}`}>
+     {productImageUrl(p)&&<img src={productImageUrl(p)} alt={p.name} onError={removeUnavailableProductImage}/>}
+     <span>{p.name}<small>{[p.department,p.category].filter(Boolean).join(' / ')} · {money(p.price)} · Delivery: {isDeliveryChargeConfigured(p)?(Number(p.delivery_charge)===0?'Free (₹0)':money(p.delivery_charge)):'Not configured'} · Stock: {p.stock??'N/A'} · {p.active===false?'Inactive':'Active'}{p.featured?' · Featured':''} · Sizes: {(p.sizes||[]).join(', ')||'No sizes listed'}{(p.age_options||[]).length>0?` · Ages: ${p.age_options.join(', ')}`:''}</small></span>
+     <label>Upload more images<input type="file" accept="image/jpeg,image/png,image/webp" multiple aria-label={`Upload images for ${p.name}`} onChange={e=>{const files=Array.from(e.target.files||[]);addProductImages(p,files);e.target.value=''}}/></label>
+     <div className="admin-product-images">{(p.images||[]).map(image=><div key={image.id||image.url}><img src={productImageUrlFromSource(image.url)} alt={`${p.name} gallery`} onError={removeUnavailableProductImage}/><button type="button" className="link" onClick={()=>setPrimaryProductImage(p,image)}>{p.image_url===image.url?'Main image':'Set main'}</button><button type="button" className="link" onClick={()=>removeExistingProductImage(p,image)}>Remove</button></div>)}</div>
+     <button type="button" className="link" onClick={()=>updateProductStock(p)}>Stock</button>
+     <button type="button" className="link" onClick={()=>toggleProductActive(p)}>{p.active===false?'Activate':'Deactivate'}</button>
+     <button type="button" className="link" onClick={()=>toggleProductFeatured(p)}>{p.featured?'Unfeature':'Feature'}</button>
+     <button type="button" className="link" onClick={()=>editProduct(p)}>Edit</button>
+     <button type="button" className="link" onClick={()=>deleteProduct(p.id)}>Delete</button>
+     {isStockOpen&&<div className="inline-stock-editor">
+      <label>Stock for {p.name}<select required value={stockDraft} onChange={e=>setStockDraft(e.target.value)}><option value="">Select stock</option>{quickStockOptions.map(n=><option key={n} value={String(n)}>{n===0?'0 (Sold out)':n}</option>)}</select></label>
+      <button type="button" className="btn" disabled={busy} onClick={()=>saveInlineStock(p,stockDraft)}>SAVE STOCK</button>
+      <button type="button" className="link" onClick={()=>setStockEditId(null)}>Cancel</button>
+     </div>}
+     {isEditing&&<form className="form admin-edit-form" onSubmit={saveEditProduct}>
+      <h4>Edit Product</h4>
+      <div className="form-grid">
+       <label>Product name<input required value={editForm.name} onChange={e=>setEditForm({...editForm,name:e.target.value})}/></label>
+       <label>Department<select required value={editForm.department} onChange={e=>{const nextDept=e.target.value;setEditForm({...editForm,department:nextDept,category_id:'',age_options:nextDept==='kids'?(editForm.age_options?.length?editForm.age_options:KIDS_AGES.slice(0,3)):[]})}}><option value="women">Women</option><option value="men">Men</option><option value="kids">Kids</option></select></label>
+       <label>Category<select required value={editForm.category_id} onChange={e=>setEditForm({...editForm,category_id:e.target.value})}><option value="">Select category</option>{editCategories.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+      </div>
+      <div className="form-grid">
+       <label>Price (INR)<input type="number" min="1" required value={editForm.price} onChange={e=>setEditForm({...editForm,price:e.target.value})}/></label>
+       <label>Compare-at price<input type="number" min="0" value={editForm.compare_at_price} onChange={e=>setEditForm({...editForm,compare_at_price:e.target.value})}/></label>
+       <label>Delivery Charge (INR)<input type="number" min="0" step="0.01" placeholder="Leave blank to deactivate" value={editForm.delivery_charge} onChange={e=>setEditForm({...editForm,delivery_charge:e.target.value})}/></label>
+       <label>Stock quantity<select required value={editForm.stock} onChange={e=>setEditForm({...editForm,stock:e.target.value})}><option value="">Select stock</option>{editStockOptions.map(n=><option key={n} value={String(n)}>{n===0?'0 (Sold out)':n}</option>)}</select></label>
+      </div>
+      <div><button type="button" className="link" onClick={()=>setEditForm({...editForm,delivery_charge:''})}>Remove / Deactivate Delivery Charge</button></div>
+      <ProductVariantPicker department={editForm.department} categoryName={editCatName} sizes={editForm.sizes} ageOptions={editForm.age_options} onSizesChange={sizes=>setEditForm(old=>({...old,sizes}))} onAgeOptionsChange={age_options=>setEditForm(old=>({...old,age_options}))}/>
+      <label>Description<textarea value={editForm.description} onChange={e=>setEditForm({...editForm,description:e.target.value})}/></label>
+      <div className="bulk-checks">
+       <label className="check"><input type="checkbox" checked={editForm.featured} onChange={e=>setEditForm({...editForm,featured:e.target.checked})}/> Featured product</label>
+       <label className="check"><input type="checkbox" checked={editForm.active} onChange={e=>setEditForm({...editForm,active:e.target.checked})}/> Active (visible to customers)</label>
+      </div>
+      <div className="bulk-actions">
+       <button type="submit" className="btn" disabled={busy}>{busy?'SAVING…':'SAVE CHANGES'}</button>
+       <button type="button" className="btn btn-outline" onClick={()=>{setEditingProductId(null);setEditForm(null)}}>CANCEL</button>
+      </div>
+     </form>}
+    </div>;
+   })}
+  </div>
+ </>;})()}{adminTab==='categories'&&<div className="admin-list"><h3>Categories</h3><form className="form" onSubmit={async e=>{e.preventDefault();const fd=new FormData(e.currentTarget);const catName=String(fd.get('name')||'').trim();const dept=String(fd.get('department')||'women');const row={name:catName,slug:slugify(catName),department:dept,active:true};try{if(!supabase)throw new Error('Category creation requires Supabase configuration.');const {data:created,error}=await supabase.from('categories').insert(row).select().single();if(error)throw error;setCategories(old=>[...old,created]);e.currentTarget.reset();notify('Category added')}catch(err){notify(err.message)}}}><label>Category name<input name="name" required/></label><label>Department<select name="department"><option value="women">Women</option><option value="men">Men</option><option value="kids">Kids</option></select></label><button className="btn">ADD CATEGORY</button></form>{categories.map(c=><div key={c.id||c.slug}><span><b>{c.name}</b><small>{c.department} · {c.active===false?'Inactive':'Active'}</small></span>{isUuid(c.id)&&<><button type="button" className="link" onClick={async()=>{const {data,error}=await supabase.from('categories').update({active:c.active===false}).eq('id',c.id).select().single();if(error)notify(error.message);else{setCategories(old=>old.map(x=>x.id===c.id?data:x));notify(data.active?'Category activated':'Category deactivated')}}}>{c.active===false?'Activate':'Deactivate'}</button><button type="button" className="link" onClick={async()=>{if(!confirm('Delete this category?'))return;const {error}=await supabase.from('categories').delete().eq('id',c.id);if(error)notify(error.message);else{setCategories(old=>old.filter(x=>x.id!==c.id));notify('Category deleted')}}}>Delete</button></>}</div>)}</div>}{adminTab==='delivery'&&<AdminDeliveryManager products={products} supabase={supabase} notify={notify} onSaved={loadStoreData} shipping={shipping} setShipping={setShipping} isUuid={isUuid} uid={uid} money={money}/>} {adminTab==='orders'&&<AdminOrders supabase={supabase} notify={notify} onOrdersChanged={()=>{fetchOrders();loadStoreData()}}/>}{adminTab==='payments'&&<AdminPayments supabase={supabase} notify={notify} onPaymentsChanged={()=>{fetchOrders()}}/>}{adminTab==='customers'&&<AdminCustomers supabase={supabase}/>}{adminTab==='notifications'&&<AdminNotifications supabase={supabase} notify={notify}/>}{adminTab==='requests'&&<AdminRequests supabase={supabase} sendDecision={sendCancelDecision} notify={notify} onRequestsChanged={()=>{fetchOrders();fetchAdminRequests();loadStoreData()}}/>}{adminTab==='settings'&&<form className="form" onSubmit={async e=>{e.preventDefault();try{const payload={id:1,store_name:String(settings.store_name||'Bulli Pitta Bujji Pitta').trim(),whatsapp_number:String(settings.whatsapp_number||'').trim()||null,contact_email:String(settings.contact_email||'').trim()||null,store_address:String(settings.store_address||'').trim()||null,upi_id:String(settings.upi_id||'').trim()||null,upi_payee_name:String(settings.upi_payee_name||'').trim()||null,upi_qr_image_url:String(settings.upi_qr_image_url||'').trim()||null,qr_payments_enabled:Boolean(settings.qr_payments_enabled&&settings.upi_id&&settings.upi_qr_image_url),offer_enabled:Boolean(settings.offer_enabled),offer_threshold:Math.max(0,Number(settings.offer_threshold)||0),offer_text:String(settings.offer_text||'').trim()||null,admin_notification_email:String(settings.admin_notification_email||'').trim()||null,updated_at:new Date().toISOString()};if(supabase){const {data,error}=await supabase.from('store_settings').upsert(payload).select().single();if(error)throw error;if(data)setSettings(data)}else{writeDemo('settings',payload)}notify('Settings saved')}catch(err){notify(err.message)}}}><h3>Store Settings</h3><label>Store name<input value={settings.store_name||''} onChange={e=>setSettings({...settings,store_name:e.target.value})}/></label><label>WhatsApp number<input value={settings.whatsapp_number||''} onChange={e=>setSettings({...settings,whatsapp_number:e.target.value})}/></label><label>Contact email<input type="email" value={settings.contact_email||''} onChange={e=>setSettings({...settings,contact_email:e.target.value})}/></label> <label>Store address<input value={settings.store_address||''} onChange={e=>setSettings({...settings,store_address:e.target.value})}/></label><h3>UPI QR Payment Settings</h3><label>Store owner's UPI ID<input value={settings.upi_id||''} onChange={e=>setSettings({...settings,upi_id:e.target.value.trim(),qr_payments_enabled:!!e.target.value.trim()&&!!settings.upi_qr_image_url&&settings.qr_payments_enabled})}/></label><label>UPI payee / display name<input value={settings.upi_payee_name||''} onChange={e=>setSettings({...settings,upi_payee_name:e.target.value})}/></label><label>Upload owner UPI QR image<input type="file" accept="image/jpeg,image/png,image/webp" onChange={e=>uploadUpiQr(e.target.files?.[0])}/></label>{settings.upi_qr_image_url&&<img className="upi-qr settings-qr" src={settings.upi_qr_image_url} alt="Configured owner UPI QR"/>}<label className="check"><input type="checkbox" checked={!!settings.qr_payments_enabled} disabled={!settings.upi_id||!settings.upi_qr_image_url} onChange={e=>setSettings({...settings,qr_payments_enabled:e.target.checked})}/> Enable UPI QR payments</label><label>Admin notification email<input type="email" value={settings.admin_notification_email||''} onChange={e=>setSettings({...settings,admin_notification_email:e.target.value})}/></label><label className="check"><input type="checkbox" checked={!!settings.offer_enabled} onChange={e=>setSettings({...settings,offer_enabled:e.target.checked})}/> Enable offer notice</label><label>Offer threshold (INR)<input type="number" min="0" value={settings.offer_threshold||0} onChange={e=>setSettings({...settings,offer_threshold:Number(e.target.value)})}/></label><label>Offer text<input value={settings.offer_text||''} onChange={e=>setSettings({...settings,offer_text:e.target.value})}/></label><button className="btn">SAVE SETTINGS</button></form>}</main>:<main className="page narrow"><SectionTitle eyebrow="RESTRICTED AREA" title="Admin Access Required"/><p>Please sign in with an administrator account.</p><button className="btn" onClick={()=>go('/admin/login')}>ADMIN LOGIN</button></main>;
  else if(route==='/contact')content=<main className="page narrow"><SectionTitle eyebrow="WE'D LOVE TO HEAR FROM YOU" title="Contact Us"/><form className="form" onSubmit={saveContact}><label>Name<input required value={contact.name} onChange={e=>setContact({...contact,name:e.target.value})}/></label><label>Email<input type="email" value={contact.email} onChange={e=>setContact({...contact,email:e.target.value})}/></label><label>Phone<input value={contact.phone} onChange={e=>setContact({...contact,phone:e.target.value})}/></label><label>Message<textarea required value={contact.message} onChange={e=>setContact({...contact,message:e.target.value})}/></label><button className="btn">SEND MESSAGE</button></form>{settings.whatsapp_number&&<a className="btn btn-outline" href={`https://wa.me/${String(settings.whatsapp_number).replace(/\D/g,'')}`} target="_blank" rel="noreferrer">CHAT ON WHATSAPP</a>}</main>;
  else content=<main className="page narrow"><SectionTitle eyebrow="WELCOME" title="Page not found"/><button className="btn" onClick={()=>go('/')}>GO HOME</button></main>;
  if(storefrontError)content=<><div className="checkout-error" role="alert">{storefrontError}</div>{content}</>;
  return <><div className="announcement-shell">{header}</div>{settings.offer_enabled&&Number(settings.offer_threshold)>0&&settings.offer_text&&<div className="offer-strip">{settings.offer_text} · {money(settings.offer_threshold)}</div>}{content}<footer className="footer"><div className="footer-main"><div className="footer-about"><button className="footer-brand" onClick={()=>go('/')}>BULLI PITTA BUJJI PITTA</button><p className="footer-store-name">SATYA SAI CLOTH STORE</p><p>Thank you for shopping with us</p><p>With love, Satya Sai Clothing Store</p>{settings.store_address&&<p className="footer-address">{settings.store_address}</p>}</div><div className="footer-column"><h3>EXPLORE</h3><button onClick={()=>go('/shop')}>Shop collections</button><button onClick={()=>go('/track')}>Track an order</button><button onClick={()=>go('/cart')}>My Cart</button><button onClick={()=>go('/admin/login')}>Admin sign in</button></div><div className="footer-column footer-contact"><h3>CONTACT</h3>{settings.contact_email&&<a href={`mailto:${settings.contact_email}`}>{settings.contact_email}</a>}{settings.store_address&&<p>{settings.store_address}</p>}{settings.whatsapp_number&&<a href={`https://wa.me/${String(settings.whatsapp_number).replace(/\D/g,'')}`} target="_blank" rel="noreferrer">Chat on WhatsApp <span aria-hidden="true">↗</span></a>}<button onClick={()=>go('/contact')}>Send us a message <span aria-hidden="true">→</span></button></div></div><div className="footer-bottom"><span>© {new Date().getFullYear()} BULLI PITTA BUJJI PITTA</span><span>CURATED WITH LOVE · SATYA SAI CLOTH STORE</span></div></footer>{settings.whatsapp_number&&<a className="wa-float" href={`https://wa.me/${String(settings.whatsapp_number).replace(/\D/g,'')}`} target="_blank" rel="noreferrer" aria-label="Chat with us on WhatsApp"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.6a8 8 0 0 1-11.8 7l-4.2 1.1 1.1-4.1A8 8 0 1 1 20 11.6Z"/><path d="M9 8.3c.4-.7.8-.6 1.1-.1l.8 1.2c.2.3.1.6-.2.9l-.5.6c.7 1.3 1.8 2.3 3.1 2.8l.5-.6c.3-.3.6-.4.9-.2l1.2.6c.4.2.5.6.2 1-.4.7-1.1 1.1-2 1-2.9-.4-5.8-3.1-6.1-5.7-.1-.7.3-1.2 1-1.5Z"/></svg></a>}{toast&&<div className="toast" role="status">{toast}</div>}{!supabaseConfigured&&<div className="demo-banner">PREVIEW MODE — configure Supabase before accepting real orders or customer data.</div>}</>;
+}
+
+function ProductVariantPicker({department,categoryName,sizes,ageOptions,onSizesChange,onAgeOptionsChange}){
+ const dept=normalizeDept(department);
+ const selectedSizes=parseUniqueList(sizes);
+ const baseOptions=sizeOptionsForProduct(dept,categoryName);
+ const customSizes=selectedSizes.filter(s=>!baseOptions.some(b=>b.toLowerCase()===s.toLowerCase()));
+ const allSizes=[...baseOptions,...customSizes];
+ const selectedAges=parseUniqueList(ageOptions);
+ const toggleItem=(list,value,setter)=>{
+  const exists=list.some(item=>item.toLowerCase()===value.toLowerCase());
+  setter(exists?list.filter(item=>item.toLowerCase()!==value.toLowerCase()):[...list,value]);
+ };
+ const sizeLabel=dept==='men'
+  ?(isPantsCategory(categoryName)?"Sizes (Men's Pants 28–48)":"Sizes (Men's Shirts S–XXXL)")
+  :dept==='kids'?'Kids Sizes':'Sizes (Women\'s S–5XL)';
+ return <div className="variant-picker">
+  <div className="variant-block">
+   <div className="variant-head">
+    <span className="variant-label">{sizeLabel}</span>
+    <span className="variant-actions">
+     <button type="button" className="link" onClick={()=>onSizesChange([...baseOptions])}>Select all</button>
+     <button type="button" className="link" onClick={()=>onSizesChange([])}>Clear</button>
+    </span>
+   </div>
+   <div className="chip-group">
+    {allSizes.map(sizeOption=>{
+     const active=selectedSizes.some(s=>s.toLowerCase()===sizeOption.toLowerCase());
+     return <button type="button" key={sizeOption} className={`chip-btn${active?' active':''}`} aria-pressed={active} onClick={()=>toggleItem(selectedSizes,sizeOption,onSizesChange)}>{sizeOption}</button>;
+    })}
+   </div>
+   <label className="small muted">Quick size selector
+    <select aria-label={sizeLabel} value="" onChange={e=>{if(e.target.value)toggleItem(selectedSizes,e.target.value,onSizesChange)}}>
+     <option value="">Toggle a size…</option>
+     {baseOptions.map(s=><option key={s} value={s}>{s} {selectedSizes.some(x=>x.toLowerCase()===s.toLowerCase())?'(selected)':''}</option>)}
+    </select>
+   </label>
+  </div>
+  {dept==='kids'&&<div className="variant-block">
+   <div className="variant-head">
+    <span className="variant-label">Kids Ages (1 Year – 15 Years)</span>
+    <span className="variant-actions">
+     <button type="button" className="link" onClick={()=>onAgeOptionsChange([...KIDS_AGES])}>Select all</button>
+     <button type="button" className="link" onClick={()=>onAgeOptionsChange([])}>Clear</button>
+    </span>
+   </div>
+   <div className="chip-group">
+    {KIDS_AGES.map(ageOption=>{
+     const active=selectedAges.some(a=>a.toLowerCase()===ageOption.toLowerCase());
+     return <button type="button" key={ageOption} className={`chip-btn${active?' active':''}`} aria-pressed={active} onClick={()=>toggleItem(selectedAges,ageOption,onAgeOptionsChange)}>{ageOption}</button>;
+    })}
+   </div>
+   <label className="small muted">Kids age dropdown
+    <select aria-label="Kids Age Dropdown" value="" onChange={e=>{if(e.target.value)toggleItem(selectedAges,e.target.value,onAgeOptionsChange)}}>
+     <option value="">Toggle an age…</option>
+     {KIDS_AGES.map(a=><option key={a} value={a}>{a} {selectedAges.some(x=>x.toLowerCase()===a.toLowerCase())?'(selected)':''}</option>)}
+    </select>
+   </label>
+  </div>}
+ </div>;
 }
 
 function SectionTitle({eyebrow,title}){return <div className="section-title"><p>{eyebrow}</p><h2>{title}</h2><span>✿</span></div>}
@@ -723,19 +1197,33 @@ function SectionTitle({eyebrow,title}){return <div className="section-title"><p>
 function AccountOrders({supabase,session,notify}){
  const [rows,setRows]=useState([]);
  const [loading,setLoading]=useState(true);
+ const [loadError,setLoadError]=useState('');
  const [utrByOrder,setUtrByOrder]=useState({});
  const [submittingId,setSubmittingId]=useState(null);
  const load=async()=>{
-  if(!supabase){setLoading(false);return}
+  if(!supabase||!session?.user?.id){setLoading(false);return}
   setLoading(true);
-  const {data,error}=await supabase.from('orders')
-   .select('id,order_reference,status,subtotal,delivery_fee,total,created_at,payment_method,delivery_address,delivery_city,delivery_pincode,tracking_number,carrier,estimated_delivery,order_items(product_name,size,quantity,unit_price),order_events(status,note,created_at),upi_payments(status,utr,submitted_at,admin_note),cancellation_requests(id,status,reason,admin_note,created_at),exchange_requests(id,status,reason,admin_note,created_at)')
+  setLoadError('');
+  const runSelect = cols => supabase.from('orders')
+   .select(cols)
+   .eq('customer_id',session.user.id)
    .order('created_at',{ascending:false});
+  const fullSelect='id,order_reference,status,subtotal,delivery_fee,total,created_at,payment_method,delivery_address,delivery_city,delivery_pincode,tracking_number,carrier,estimated_delivery,order_items(product_id,product_name,product_image_url,size,age,delivery_charge,quantity,unit_price,line_total),order_events(status,note,created_at),upi_payments(status,utr,submitted_at,admin_note),cancellation_requests(id,status,reason,admin_note,created_at),exchange_requests(id,status,reason,admin_note,created_at)';
+  const compatSelect='id,order_reference,status,subtotal,delivery_fee,total,created_at,payment_method,delivery_address,delivery_city,delivery_pincode,tracking_number,carrier,estimated_delivery,order_items(product_id,product_name,product_image_url,size,quantity,unit_price,line_total),order_events(status,note,created_at),upi_payments(status,utr,submitted_at,admin_note),cancellation_requests(id,status,reason,admin_note,created_at),exchange_requests(id,status,reason,admin_note,created_at)';
+  const basicSelect='id,order_reference,status,subtotal,delivery_fee,total,created_at,payment_method,delivery_address,delivery_city,delivery_pincode,tracking_number,carrier,estimated_delivery,order_items(*)';
+  let res=await runSelect(fullSelect);
+  if(res.error){
+   const msg=String(res.error.message||'').toLowerCase();
+   if(res.error.code==='42703'||res.error.code==='PGRST204'||msg.includes('does not exist')||msg.includes('schema cache')){
+    res=await runSelect(compatSelect);
+    if(res.error)res=await runSelect(basicSelect);
+   }
+  }
   setLoading(false);
-  if(error)notify(error.message);
-  else setRows(data||[]);
+  if(res.error){setLoadError(res.error.message||'Unable to load orders');notify(res.error.message)}
+  else setRows(res.data||[]);
  };
- useEffect(()=>{load()},[supabase]);
+ useEffect(()=>{load()},[supabase,session?.user?.id]);
  const ask=async(id,kind)=>{
   const why=prompt('Please tell us why you are requesting this '+kind+':');
   if(!why||!why.trim())return;
@@ -758,7 +1246,7 @@ function AccountOrders({supabase,session,notify}){
   }catch(err){notify(err.message||'Unable to submit UTR')}finally{setSubmittingId(null)}
  };
  if(loading)return <p className="muted">Loading your orders…</p>;
- return <div className="account-orders">{rows.map(o=>{
+ return <div className="account-orders">{loadError&&<div className="checkout-error" role="alert" style={{gridColumn:'1 / -1'}}>{loadError}</div>}{rows.map(o=>{
   const payment=firstRelated(o.upi_payments);
   const hasPendingCancel=(o.cancellation_requests||[]).some(r=>r.status==='pending');
   const hasPendingExchange=(o.exchange_requests||[]).some(r=>r.status==='pending');
@@ -767,7 +1255,7 @@ function AccountOrders({supabase,session,notify}){
   return <div className="account-order-card" key={o.id}>
    <b>{o.order_reference}</b><span>{o.status}</span><strong>{money(o.total)}</strong>
    <small>Placed: {new Date(o.created_at).toLocaleString()} · Subtotal: {money(o.subtotal)} · Delivery: {money(o.delivery_fee)}</small>
-   <small>{(o.order_items||[]).map(i=>`${i.product_name}${i.size?` (${i.size})`:''} × ${i.quantity}`).join(' · ')}</small>
+   <div className="order-item-list" style={{gridColumn:'1 / -1'}}>{(o.order_items||[]).map((i,idx)=><div className="order-item-chip" key={`${i.product_id||i.product_name}-${idx}`}>{productImageUrlFromSource(i.product_image_url)&&<img className="order-item-thumb" src={productImageUrlFromSource(i.product_image_url)} alt={i.product_name} onError={removeUnavailableProductImage}/>}<div className="grow"><b>{i.product_name}{formatItemVariant(i)}</b><small className="muted">Qty: {i.quantity} × {money(i.unit_price)}</small></div><b>{money(i.line_total??(Number(i.unit_price)*Number(i.quantity)))}</b></div>)}</div>
    {o.payment_method==='cash_on_delivery'?<small>Cash on Delivery</small>:o.payment_method==='pay_at_store'?<small>Pay at Store</small>:payment?.status==='verified'?<small>Payment Verified (UTR: {payment.utr})</small>:payment?.status==='rejected'?<small>Payment Rejected — submit a valid UTR after contacting the store. {payment.admin_note||''}</small>:payment?.status==='pending_verification'?<small>Payment Pending Verification (UTR: {payment.utr})</small>:<small>UPI Payment — UTR not submitted</small>}
    {canSubmitUtr&&<form className="form" style={{gridColumn:'1 / -1'}} onSubmit={e=>submitOrderUtr(e,o.id)}><label>Submit UTR / UPI Reference<input required maxLength="50" value={utrByOrder[o.id]||''} onChange={e=>setUtrByOrder(old=>({...old,[o.id]:e.target.value}))} placeholder="Enter 6-50 char UTR"/></label><button className="btn" disabled={submittingId===o.id}>{submittingId===o.id?'SUBMITTING…':'SUBMIT UTR'}</button></form>}
    {o.tracking_number&&<small>Tracking: {o.carrier||'Courier'} · {o.tracking_number}{o.estimated_delivery?` · Est: ${o.estimated_delivery}`:''}</small>}
@@ -783,7 +1271,7 @@ function AdminOrders({supabase,notify,onOrdersChanged}){
  const [rows,setRows]=useState([]);
  const load=async()=>{
   if(!supabase){setRows([]);return}
-  const {data,error}=await supabase.from('orders').select('id,order_reference,status,subtotal,delivery_fee,total,customer_name,customer_phone,customer_email,delivery_address,delivery_city,delivery_state,delivery_pincode,customer_notes,created_at,payment_method,order_items(product_name,size,quantity,unit_price,line_total),upi_payments(id,status,utr,admin_note),tracking_number,carrier,estimated_delivery').order('created_at',{ascending:false});
+  const {data,error}=await supabase.from('orders').select('id,order_reference,status,subtotal,delivery_fee,total,customer_name,customer_phone,customer_email,delivery_address,delivery_city,delivery_state,delivery_pincode,customer_notes,created_at,payment_method,order_items(product_id,product_name,product_image_url,size,age,delivery_charge,quantity,unit_price,line_total),upi_payments(id,status,utr,admin_note),tracking_number,carrier,estimated_delivery').order('created_at',{ascending:false});
   if(error){notify(error.message);return}
   setRows(data||[]);
  };
@@ -792,6 +1280,9 @@ function AdminOrders({supabase,notify,onOrdersChanged}){
   const {error}=await supabase.rpc('admin_update_order_status',{p_order_id:id,p_status:status});
   if(error){notify(error.message);await load();return}
   notify('Order status updated');
+  if(status==='delivered'||status==='cancelled'){
+   Promise.resolve().then(()=>invokeEdge('send-whatsapp-notifications',{order_id:id})).catch(()=>{});
+  }
   await load();
   onOrdersChanged?.();
  };
@@ -836,14 +1327,23 @@ function AdminOrders({supabase,notify,onOrdersChanged}){
  return <div className="admin-list">{rows.map(order=>{
   const payment=firstRelated(order.upi_payments);
   const addressText=[order.delivery_address,order.delivery_city,order.delivery_state,order.delivery_pincode].filter(Boolean).join(', ');
-  const itemsText=(order.order_items||[]).map(i=>`${i.product_name}${i.size?` (${i.size})`:''} × ${i.quantity}`).join(' · ');
+  const itemsText=(order.order_items||[]).map(i=>`${i.product_name}${formatItemVariant(i)} × ${i.quantity} (${money(i.unit_price)})`).join(' · ');
+  const seenDel=new Set();
+  const productDeliveries=(order.order_items||[]).filter(i=>{
+   const key=i.product_id||i.product_name;
+   if(seenDel.has(key))return false;
+   seenDel.add(key);
+   return i.delivery_charge!==undefined&&i.delivery_charge!==null;
+  }).map(i=>`${i.product_name}: ${money(i.delivery_charge)}`);
   return <div key={order.id}>
    <span>
     <b>{order.order_reference} · {order.status}</b>
     <small>{order.customer_name} · {order.customer_phone}{order.customer_email?` · ${order.customer_email}`:''}</small>
     {addressText&&<small>Address: {addressText}</small>}
     {itemsText&&<small>Items: {itemsText}</small>}
-    <small>Subtotal: {money(order.subtotal)} · Delivery: {money(order.delivery_fee)} · Total: {money(order.total)}</small>
+    {(order.order_items||[]).length>0&&<div className="order-item-list">{order.order_items.map((i,idx)=><div className="order-item-chip" key={`${i.product_id||i.product_name}-${idx}`}>{productImageUrlFromSource(i.product_image_url)&&<img className="order-item-thumb" src={productImageUrlFromSource(i.product_image_url)} alt={i.product_name} onError={removeUnavailableProductImage}/>}<div className="grow"><b>{i.product_name}{formatItemVariant(i)}</b><small className="muted">Qty: {i.quantity} × {money(i.unit_price)}{i.delivery_charge!=null?` · Del: ${money(i.delivery_charge)}`:''}</small></div><b>{money(i.line_total??(Number(i.unit_price)*Number(i.quantity)))}</b></div>)}</div>}
+    {productDeliveries.length>0&&<small>Product delivery charges: {productDeliveries.join(' · ')}</small>}
+    <small>Subtotal: {money(order.subtotal)} · Delivery total: {money(order.delivery_fee)} · Total: {money(order.total)}</small>
     <small>Payment: {paymentLabel(order)} · Placed: {new Date(order.created_at).toLocaleString()}</small>
    </span>
    <strong>{money(order.total)}</strong>
@@ -857,10 +1357,74 @@ function AdminOrders({supabase,notify,onOrdersChanged}){
 
 function AdminCustomers({supabase}){const [rows,setRows]=useState([]);const [error,setError]=useState('');useEffect(()=>{if(!supabase)return;supabase.from('profiles').select('id,full_name,phone,role,created_at').order('created_at',{ascending:false}).then(({data,error:queryError})=>{if(queryError)setError(queryError.message);else setRows(data||[])})},[supabase]);return <div className="admin-list">{error&&<p role="alert">{error}</p>}{rows.map(p=><div key={p.id}><span><b>{p.full_name||'Customer'}</b><small>{p.phone||'No phone saved'} · {p.role} · Joined {new Date(p.created_at).toLocaleDateString()}</small></span></div>)}{!error&&!rows.length&&<p>No registered customers found.</p>}</div>}
 
+function AdminDeliveryManager({products,supabase,notify,onSaved,shipping,setShipping,isUuid,uid,money}){
+ const [drafts,setDrafts]=useState({});
+ const [savingId,setSavingId]=useState(null);
+ const updateProductDelivery=async(product,nextChargeValue)=>{
+  if(!supabase)return notify('Delivery configuration requires Supabase');
+  const parsed=nextChargeValue===''||nextChargeValue===null?null:Number(nextChargeValue);
+  if(parsed!==null&&(!Number.isFinite(parsed)||parsed<0))return notify('Enter a valid non-negative delivery charge');
+  setSavingId(product.id);
+  try{
+   const {error}=await supabase.from('products').update({delivery_charge:parsed===null?null:Math.round(parsed*100)/100,delivery_charge_configured:parsed!==null,updated_at:new Date().toISOString()}).eq('id',product.id);
+   if(error)throw error;
+   await onSaved?.();
+   notify(parsed===null?`Delivery charge deactivated for ${product.name}`:`Delivery charge updated for ${product.name}`);
+  }catch(e){notify(e.message||'Unable to update delivery charge')}finally{setSavingId(null)}
+ };
+ return <div className="admin-list">
+  <h3>Admin-Controlled Product Delivery Charges</h3>
+  <p className="muted small">Configure or deactivate delivery charges per product. Delivery applies once per distinct product in checkout. Unconfigured products do not invent a default charge and cannot be ordered until configured.</p>
+  {products.map(p=>{
+   const configured=isDeliveryChargeConfigured(p);
+   const draftVal=drafts[p.id]!==undefined?drafts[p.id]:(configured?String(p.delivery_charge):'');
+   return <div key={p.id}>
+    <span>
+     <b>{p.name}</b>
+     <small>{[p.department,p.category].filter(Boolean).join(' / ')} · Current: {configured?(Number(p.delivery_charge)===0?'Free (₹0)':money(p.delivery_charge)):'Not configured (Deactivated)'}</small>
+    </span>
+    <label style={{minWidth:'140px'}}>Delivery (INR)<input type="number" min="0" step="0.01" placeholder="Enter 0 or amount" value={draftVal} onChange={e=>setDrafts(old=>({...old,[p.id]:e.target.value}))}/></label>
+    <button type="button" className="btn btn-outline" disabled={savingId===p.id} onClick={()=>updateProductDelivery(p,draftVal)}>{savingId===p.id?'SAVING…':'SAVE'}</button>
+    {configured&&<button type="button" className="link" disabled={savingId===p.id} onClick={()=>{setDrafts(old=>({...old,[p.id]:''}));updateProductDelivery(p,null)}}>Deactivate</button>}
+   </div>;
+  })}
+  {!products.length&&<p className="muted small">No products loaded yet.</p>}
+  <h3>Legacy Delivery Methods (Reference Only)</h3>
+  <form className="form" onSubmit={async e=>{e.preventDefault();const fd=new FormData(e.currentTarget);const row={name:String(fd.get('name')||'').trim(),description:String(fd.get('description')||'').trim(),price:Number(fd.get('price')),free_above:fd.get('free_above')?Number(fd.get('free_above')):null,requires_address:fd.get('requires_address')==='yes',active:true};try{if(supabase){const {data:created,error}=await supabase.from('shipping_methods').insert(row).select().single();if(error)throw error;setShipping(old=>[...old,created])}else{setShipping(old=>[...old,{...row,id:uid()}])}e.currentTarget.reset();notify('Delivery method added')}catch(err){notify(err.message)}}}><label>Method name<input name="name" required/></label><label>Description<input name="description"/></label><label>Delivery fee<input type="number" min="0" name="price" defaultValue="0"/></label><label>Free delivery above (optional)<input type="number" min="0" name="free_above"/></label><label>Address required<select name="requires_address"><option value="yes">Yes</option><option value="no">No (pickup)</option></select></label><button className="btn">ADD DELIVERY METHOD</button></form>
+  {shipping.map(s=><div key={s.id||s.name}><span>{s.name}<small>{money(s.price)} · {s.requires_address===false?'Pickup':'Address required'} · {s.active===false?'Inactive':'Active'}</small></span>{supabase&&isUuid(s.id)&&<button type="button" className="link" onClick={async()=>{const {data,error}=await supabase.from('shipping_methods').update({active:s.active===false}).eq('id',s.id).select().single();if(error)notify(error.message);else{setShipping(old=>old.map(x=>x.id===s.id?data:x));notify('Delivery method updated')}}}>{s.active===false?'Activate':'Deactivate'}</button>}</div>)}
+ </div>;
+}
+
 function AdminNotifications({supabase,notify}){
- const [rows,setRows]=useState([]);const [error,setError]=useState('');const [sending,setSending]=useState(false);
- const load=()=>{if(!supabase)return;supabase.from('admin_notifications').select('*').order('created_at',{ascending:false}).limit(100).then(({data,error:queryError})=>{if(queryError)setError(queryError.message);else setRows(data||[])})};
+ const [rows,setRows]=useState([]);const [waRows,setWaRows]=useState([]);const [error,setError]=useState('');const [waError,setWaError]=useState('');const [sending,setSending]=useState(false);const [sendingWa,setSendingWa]=useState(false);
+ const load=async()=>{
+  if(!supabase)return;
+  const [emailRes,waRes]=await Promise.all([
+   supabase.from('admin_notifications').select('*').order('created_at',{ascending:false}).limit(100),
+   supabase.from('whatsapp_notifications').select('*').order('created_at',{ascending:false}).limit(100)
+  ]);
+  if(emailRes.error)setError(emailRes.error.message);else{setError('');setRows(emailRes.data||[])}
+  if(waRes.error)setWaError(waRes.error.message);else{setWaError('');setWaRows(waRes.data||[])}
+ };
  useEffect(()=>{load()},[supabase]);
+ const unreadCount=rows.filter(n=>!n.read_at).length;
+ const markRead=async id=>{
+  if(!supabase)return;
+  const nowIso=new Date().toISOString();
+  const {error:updError}=await supabase.from('admin_notifications').update({read_at:nowIso}).eq('id',id);
+  if(updError){notify?.('Apply migration 013 to persist notification read status: '+updError.message);return}
+  setRows(old=>old.map(n=>n.id===id?{...n,read_at:nowIso}:n));
+ };
+ const markAllRead=async()=>{
+  if(!supabase)return;
+  const nowIso=new Date().toISOString();
+  const unreadIds=rows.filter(n=>!n.read_at).map(n=>n.id);
+  if(!unreadIds.length)return;
+  const {error:updError}=await supabase.from('admin_notifications').update({read_at:nowIso}).in('id',unreadIds);
+  if(updError){notify?.('Apply migration 013 to persist notification read status: '+updError.message);return}
+  setRows(old=>old.map(n=>({...n,read_at:n.read_at||nowIso})));
+  notify?.('All notifications marked read');
+ };
  const sendQueued=async()=>{
   if(!supabase)return;
   setSending(true);
@@ -868,11 +1432,42 @@ function AdminNotifications({supabase,notify}){
    const {data,error:fnError}=await invokeEdge('send-admin-notifications',{});
    if(fnError)throw fnError;
    if(data&&data.ok===false)throw new Error(data.message||'Unable to send notifications');
-   notify?.(`Processed queued notifications (sent: ${data?.sent??0})`);
+   notify?.(`Processed queued email notifications (sent: ${data?.sent??0})`);
    load();
   }catch(e){notify?.(e.message||'Unable to send queued email notifications')}finally{setSending(false)}
  };
- return <div className="admin-list"><button type="button" className="btn btn-outline" disabled={sending} onClick={sendQueued}>{sending?'SENDING…':'SEND QUEUED EMAILS'}</button>{error&&<p role="alert">{error}</p>}{rows.map(n=><div key={n.id}><span><b>{n.title}</b><small>{n.body} · {new Date(n.created_at).toLocaleString()}</small></span><small>{n.sent_at?'Email sent':n.last_error?`Email failed (attempt ${n.attempts||1}): ${n.last_error}`:'Email queued'}</small></div>)}{!error&&!rows.length&&<p>No notifications yet.</p>}</div>;
+ const sendQueuedWhatsApp=async()=>{
+  if(!supabase)return;
+  setSendingWa(true);
+  try{
+   const {data,error:fnError}=await invokeEdge('send-whatsapp-notifications',{});
+   if(fnError)throw fnError;
+   if(data&&data.ok===false)throw new Error(data.message||'Unable to send WhatsApp notifications');
+   notify?.(`Processed queued WhatsApp messages (sent: ${data?.sent??0})`);
+   load();
+  }catch(e){notify?.(e.message||'Unable to send queued WhatsApp messages')}finally{setSendingWa(false)}
+ };
+ return <div className="admin-list">
+  <div className="admin-mode-switch">
+   <button type="button" className="btn btn-outline" disabled={sending} onClick={sendQueued}>{sending?'SENDING EMAILS…':'SEND QUEUED EMAILS'}</button>
+   <button type="button" className="btn btn-outline" disabled={sendingWa} onClick={sendQueuedWhatsApp}>{sendingWa?'SENDING WHATSAPP…':'SEND QUEUED WHATSAPP'}</button>
+   {unreadCount>0&&<button type="button" className="btn btn-outline" onClick={markAllRead}>MARK ALL READ ({unreadCount})</button>}
+  </div>
+  <h3>WhatsApp Notifications</h3>
+  {waError&&<p className="muted small" role="alert">WhatsApp log unavailable ({waError})</p>}
+  {waRows.map(w=><div key={w.id}>
+   <span>
+    <b>{w.event_type} ({w.recipient_role}) · {w.payload?.order_reference||w.order_id}</b>
+    <small>{w.recipient_phone?`To: ${w.recipient_phone} · `:''}{w.payload?.customer_name?`${w.payload.customer_name} · `:''}{w.payload?.payment_method_label||''} ({w.payload?.payment_status||''}) · Total: {money(w.payload?.total)} · {new Date(w.created_at).toLocaleString()}</small>
+   </span>
+   <small>{w.sent_at?`WhatsApp sent${w.provider_message_id?` (ID: ${w.provider_message_id})`:''}`:w.last_error?`WhatsApp failed (attempt ${w.attempts||1}): ${w.last_error}`:`WhatsApp ${w.status||'queued'}`}</small>
+  </div>)}
+  {!waError&&!waRows.length&&<p className="muted small">No WhatsApp notifications yet.</p>}
+  <h3>Email & Admin Panel Notifications {unreadCount>0?`(${unreadCount} unread)`:''}</h3>
+  {error&&<p role="alert">{error}</p>}
+  {rows.map(n=><div key={n.id}><span><b>{n.title} {!n.read_at&&<small className="payment-status pending">Unread</small>}</b><small>{n.body} · {new Date(n.created_at).toLocaleString()}</small></span><small>{n.sent_at?'Email sent':n.last_error?`Email failed (attempt ${n.attempts||1}): ${n.last_error}`:'Email queued'}</small>{!n.read_at&&<button type="button" className="link" onClick={()=>markRead(n.id)}>Mark read</button>}</div>)}
+  {!error&&!rows.length&&<p className="muted small">No email notifications yet.</p>}
+ </div>;
 }
 
 function AdminRequests({supabase,sendDecision,notify,onRequestsChanged}){

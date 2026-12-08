@@ -75,3 +75,63 @@ After applying 008 and 009:
    ```
 5. Set the admin notification email in Admin > Settings. Failed sends show in Admin > Notifications
    with the Resend error and are retried (up to 8 attempts).
+
+## Migration 010 — product management updates (apply after 008 and 009)
+
+`010_product_management_updates.sql` is additive and idempotent. It adds `products.age_options`
+(`text[] not null default '{}'`), drops any fixed `products.stock` column default (`ALTER COLUMN stock DROP DEFAULT`)
+without modifying existing rows' stock counts, adds `order_items.age`, updates `place_order(jsonb)`
+to validate and save selected item `age` alongside `size`, and updates `admin_notification_order_details`
+to display age and size together. `products_slug_key` uniqueness is preserved.
+
+## Migration 011 — product-wise delivery charges & Meta WhatsApp notifications (apply after 010)
+
+`011_whatsapp_and_product_delivery_charges.sql` is additive and idempotent:
+- Adds `products.delivery_charge` (`numeric(12,2) not null default 0 check (delivery_charge >= 0)`) and
+  `order_items.delivery_charge` snapshot so edits never alter historical orders.
+- Replaces the fixed ₹50 delivery fee in `place_order(jsonb)` with server-computed sum of `delivery_charge`
+  **once per distinct product** (quantity never multiplies delivery charge), preserving stock locks,
+  idempotency, age/size checks, and existing order totals.
+- Creates `public.whatsapp_notifications` with unique `dedupe_key`, triggers for `admin_new_order`,
+  `customer_order_confirmation`, and `customer_order_delivered`, atomic `claim_whatsapp_notifications` /
+  `complete_whatsapp_notification` helpers (`service_role` only), admin-only `SELECT` RLS, and optional
+  `pg_net` automatic dispatch.
+
+### Meta WhatsApp Business Cloud API Setup & Required Secrets
+1. Deploy the Edge Function: `supabase functions deploy send-whatsapp-notifications`
+2. Configure these Supabase Edge Function secrets (`supabase secrets set ...`):
+   - `WHATSAPP_ACCESS_TOKEN`: Meta WhatsApp Business Cloud API System User access token
+   - `WHATSAPP_PHONE_NUMBER_ID`: Your WhatsApp Business Phone Number ID from Meta Developer Portal
+   - `ADMIN_WHATSAPP_NUMBER`: Admin mobile number with country code (e.g. `919876543210`)
+   - `WHATSAPP_CRON_SECRET`: Long random bearer secret (or reuse `NOTIFICATION_CRON_SECRET`)
+   - Optional overrides: `WHATSAPP_API_VERSION` (default `v21.0`), `WHATSAPP_TEMPLATE_LANG` (default `en`),
+     `WHATSAPP_ADMIN_ORDER_TEMPLATE` (default `admin_new_order_alert`),
+     `WHATSAPP_CUSTOMER_CONFIRM_TEMPLATE` (default `customer_order_confirmation`),
+     `WHATSAPP_CUSTOMER_DELIVERED_TEMPLATE` (default `customer_order_delivered`).
+3. Create and get these 3 utility message templates approved in Meta Business Manager:
+   - `admin_new_order_alert` (Header: **Media / Image**, Body `{{1}}`..`{{8}}`): Header = Ordered product image; Body = `{{1}}` Order ID/Ref, `{{2}}` Order Date & Time (IST), `{{3}}` Customer Name & Phone, `{{4}}` Complete Delivery Address, `{{5}}` Product Names/Sizes/Ages/Qty/Prices/Del, `{{6}}` Subtotal/Delivery Breakdown/Total Amount, `{{7}}` Payment Method, `{{8}}` Payment Status (include heading **"New Order Received"** in template text).
+   - `customer_order_confirmation` (Body `{{1}}`..`{{5}}`): Order ID/Ref, Product details, Total/Delivery, Payment Method, Payment Status.
+   - `customer_order_delivered` (Body `{{1}}`..`{{4}}`): Customer Name, Order ID/Ref, Total Amount, Payment Status.
+4. Optional Vault + `pg_net` instant server dispatch (in addition to checkout/admin triggers):
+   ```sql
+   select vault.create_secret('https://<project-ref>.supabase.co/functions/v1/send-whatsapp-notifications','whatsapp_notifications_function_url');
+   select vault.create_secret('<same value as WHATSAPP_CRON_SECRET>','whatsapp_notifications_cron_secret');
+   ```
+5. Check WhatsApp queue delivery status and Meta error logs in **Admin > Notifications**.
+
+## Migration 012 — audit fixes: no default stock, storage policies & WhatsApp product images (apply after 011)
+
+## Migration 013 — master audit fixes (apply after 012)
+
+`013_master_audit_fixes.sql` is additive and idempotent:
+- Ensures `handle_new_user()` trigger on `auth.users` exists and backfills missing `public.profiles` rows.
+- Non-destructively restores `orders.customer_id` ownership for logged-in orders whose `customer_email`
+  matches a confirmed `auth.users` account when `customer_id` was `NULL` (preserving historical guest orders).
+- Removes automatic `delivery_charge` default (`products.delivery_charge` is nullable until Admin configures it), adds `products.delivery_charge_configured` + trigger so legacy `011` default-`0` rows cannot pass checkout while intentionally configured `₹0` delivery charges are preserved, and drops any fixed `products.stock` default while keeping `stock >= 0` sold-out support.
+- Enforces `auth.uid() IS NOT NULL` (revoking `anon` execute on `place_order(jsonb)`) and server-side checks that
+  every ordered product has an Admin-configured `delivery_charge >= 0`.
+- Adds `admin_notifications.read_at` / `read_by`, exchange request notification dedupe, and
+  `customer_order_cancelled` WhatsApp notification trigger + multi-product photo support.
+- Optional multi-product photo template secret: `WHATSAPP_ADMIN_ITEM_TEMPLATE` (e.g. `admin_order_item_photo`
+  with Image Header + 7 body vars: Order Ref, Product Name, Size, Kids Age, Qty, Unit Price, Subtotal),
+  and `WHATSAPP_CUSTOMER_CANCELLED_TEMPLATE` (`customer_order_cancelled`).

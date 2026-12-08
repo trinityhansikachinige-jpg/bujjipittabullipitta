@@ -10,12 +10,14 @@ const diagStructure = read("../supabase/diagnostics/01_structure_readonly.sql");
 const diagData = read("../supabase/diagnostics/02_data_counts_readonly.sql");
 const otp = read("../supabase/functions/guest-order-otp/index.ts");
 const adminNotifFn = read("../supabase/functions/send-admin-notifications/index.ts");
+const whatsappFn = read("../supabase/functions/send-whatsapp-notifications/index.ts");
 const css = read("../src/app.css");
 const theme = read("../src/theme.css");
 const checkoutUi = app.slice(app.indexOf("else if(route==='/checkout')"), app.indexOf("else if(route==='/order-confirmation')"));
 const placeOrderHandler = app.slice(app.indexOf("const placeOrder=async"), app.indexOf("const submitUpiUtr="));
 
-assert.match(app, /const HOME_DELIVERY_FEE = 50/, "Home Delivery fee is fixed at ₹50");
+assert.doesNotMatch(app, /HOME_DELIVERY_FEE\s*=\s*50/, "Fixed ₹50 delivery fee has been removed from the storefront");
+assert.match(app, /computeOrderTotals\(checkoutItems,products\)/, "Checkout totals use product-wise delivery charges");
 assert.match(app, /const MAX_QTY_PER_PRODUCT = 20/, "Client-side product quantity is capped");
 assert.match(app, /useState\(\(\)=>supabaseConfigured\?\[\]:readDemo\('products',\[\]\)/, "Configured storefronts do not price checkout from stale local demo products");
 assert.match(app, /const isValidCheckoutItem = item => isUuid/, "Cart entries require a valid product UUID");
@@ -30,7 +32,7 @@ assert.match(app, /submittingOrder\.current\|\|placingOrder\|\|busy/, "Repeated 
 assert.match(app, /sessionStorage\.getItem\('bp_order_idempotency_key'\)/, "Order retries reuse a session key");
 assert.match(app, /abortSignal\(rpcController\.signal\)/, "Checkout RPC has a bounded timeout");
 assert.match(app, /if\(error\)throw error/, "Supabase RPC errors are surfaced");
-assert.match(placeOrderHandler, /items:checkoutItems\.map\(x=>\(\{product_id:x\.product_id,quantity:Number\(x\.qty\),size:x\.size\|\|null\}\)\)/, "RPC receives product IDs, quantities and selected sizes");
+assert.match(placeOrderHandler, /items:checkoutItems\.map\(x=>\(\{product_id:x\.product_id,quantity:Number\(x\.qty\),size:x\.size\|\|null,age:x\.age\|\|null\}\)\)/, "RPC receives product IDs, quantities, selected sizes and selected ages");
 assert.doesNotMatch(placeOrderHandler, /shipping_method_id|shipping_id|delivery method/i, "Checkout no longer requires a shipping-method UUID");
 assert.doesNotMatch(checkoutUi, /shipping_method_id|shipping_id|Delivery method/i, "Checkout UI does not request a delivery method");
 assert.match(placeOrderHandler, /payment_method:checkout\.payment_method/, "Selected payment method is sent to the order RPC");
@@ -137,10 +139,74 @@ assert.ok(styleColors.length >= approvedColors.size, "The complete approved pale
 assert.ok(styleColors.every(color => approvedColors.has(color.toUpperCase())), "Styles use only approved palette colors");
 assert.match(css, /@media\s*\(\s*max-width\s*:\s*[\d.]+px\s*\)/, "Mobile responsive styles exist");
 
+// 010: duplicate product names, bulk add, department sizes/ages, inline edit
+const prodSql = read("../supabase/migrations/010_product_management_updates.sql");
+assert.match(prodSql, /add column if not exists age_options text\[\] not null default '\{\}'/i, "010 adds products.age_options");
+assert.match(prodSql, /alter column stock drop default/i, "010 removes fixed default stock on products.stock");
+assert.doesNotMatch(prodSql, /alter column stock set default/i, "010 does not set a fixed default stock value");
+assert.match(prodSql, /add column if not exists age text/i, "010 adds order_items.age");
+assert.match(prodSql, /create or replace function public\.place_order\(p_customer jsonb\)/i, "010 updates place_order to validate & save age");
+assert.match(prodSql, /create or replace function public\.admin_notification_order_details\(p_order_id uuid\)/i, "010 updates admin notification item formatting with age");
+assert.match(otp, /product_name,product_image_url,size,age,delivery_charge,quantity,unit_price,line_total/, "Guest order tracking Edge Function selects item age and delivery charge");
+assert.doesNotMatch(helpers, /DEFAULT_PRODUCT_STOCK/, "Fixed default stock value has been removed");
+assert.match(helpers, /MAX_PRODUCT_STOCK = 35/, "Max dropdown stock is 35");
+assert.match(helpers, /MAX_BULK_PRODUCTS = 200/, "Bulk add supports up to 200 products in one batch");
+assert.match(app, /stock:''/, "New product and bulk add forms start with empty stock selection");
+assert.match(app, /<option value="">Select stock<\/option>/, "Stock dropdowns require explicit selection");
+assert.match(helpers, /isDeliveryChargeConfigured/, "Strict Admin delivery charge check helper exists");
+assert.match(app, /isSlugCollisionError[\s\S]*23505/, "Frontend handles PostgreSQL 23505 unique slug collisions safely");
+assert.match(app, /saveBulkProducts/, "Admin Bulk Product Add handler exists");
+assert.match(app, /saveEditProduct/, "Admin full inline Edit Product handler exists");
+assert.match(app, /fetchAllRows/, "Catalog queries paginate cleanly past PostgREST 1000-row limits");
+
+// 011: product-wise delivery charges & Meta WhatsApp Cloud API notifications
+const deliveryWaSql = read("../supabase/migrations/011_whatsapp_and_product_delivery_charges.sql");
+assert.match(deliveryWaSql, /add column if not exists delivery_charge numeric\(12,2\) not null default 0 check \(delivery_charge >= 0\)/i, "011 adds non-negative products.delivery_charge");
+assert.match(deliveryWaSql, /create table if not exists public\.whatsapp_notifications/i, "011 creates whatsapp_notifications queue table");
+assert.match(deliveryWaSql, /dedupe_key text not null unique/i, "011 enforces unique deduplication key on WhatsApp notifications");
+assert.match(deliveryWaSql, /create trigger orders_notify_whatsapp_delivered/i, "011 queues WhatsApp notification when order is marked delivered");
+assert.match(deliveryWaSql, /v_fee:=v_fee\+greatest\(coalesce\(v_product\.delivery_charge,0\),0\)/i, "011 place_order calculates delivery charge once per distinct product");
+assert.doesNotMatch(deliveryWaSql, /v_fee constant numeric\(12,2\):=50/i, "011 removes hardcoded ₹50 fee from place_order");
+assert.match(deliveryWaSql, /enqueue_order_whatsapp_notifications\(v_order\.id\)/i, "011 queues admin and customer WhatsApp messages after order_items insert");
+assert.match(whatsappFn, /graph\.facebook\.com/, "WhatsApp Edge Function uses official Meta WhatsApp Business Cloud API");
+assert.match(whatsappFn, /type:\s*"template"/, "WhatsApp Edge Function uses approved WhatsApp message templates");
+assert.match(whatsappFn, /claim_whatsapp_notifications/, "WhatsApp Edge Function claims rows atomically with FOR UPDATE SKIP LOCKED");
+assert.match(whatsappFn, /complete_whatsapp_notification/, "WhatsApp Edge Function records verified message IDs and real errors without faking sends");
+assert.doesNotMatch(app, /WHATSAPP_ACCESS_TOKEN|WHATSAPP_PHONE_NUMBER_ID|ADMIN_WHATSAPP_NUMBER/, "Meta WhatsApp tokens and Admin number are never referenced in frontend code");
+assert.match(otp, /product_name,product_image_url,size,age,delivery_charge,quantity,unit_price,line_total/, "Guest OTP Edge Function selects item delivery charge snapshot");
+assert.match(app, /send-whatsapp-notifications/, "Frontend triggers non-blocking server-side WhatsApp dispatch");
+assert.match(app, /Product delivery charges:/, "Admin order view shows product-wise delivery charges");
+assert.match(app, /removeUploadedAssets/, "Failed product save rolls back uploaded images and orphan records cleanly");
+assert.match(app, /order-item-thumb/, "Order confirmation, customer history, tracking, and admin orders render product images");
+
+// 012: final audit fixes (no default stock, storage policies, WhatsApp product photos & IST date/time)
+const auditSql = read("../supabase/migrations/012_audit_fixes_stock_and_whatsapp_images.sql");
+assert.match(auditSql, /alter column stock drop default\b/i, "012 removes fixed default stock on products.stock");
+assert.doesNotMatch(auditSql, /alter column stock set default/i, "012 does not set a fixed default stock value");
+assert.match(auditSql, /insert into storage\.buckets/i, "012 ensures product-images and upi-qr storage buckets exist");
+assert.match(auditSql, /primary_image_url/i, "012 whatsapp_order_snapshot includes ordered product photo URL");
+assert.match(auditSql, /placed_at/i, "012 whatsapp_order_snapshot includes formatted IST order date and time");
+assert.match(whatsappFn, /\/media/, "WhatsApp Edge Function uploads product photos via Meta Media API");
+assert.match(whatsappFn, /type:\s*"header"/, "WhatsApp Edge Function sends product image in approved template header");
+
+const masterSql = read("../supabase/migrations/013_master_audit_fixes.sql");
+assert.match(masterSql, /alter column delivery_charge drop default/i, "013 removes hardcoded/automatic delivery_charge default");
+assert.match(masterSql, /add column if not exists delivery_charge_configured boolean/i, "013 tracks explicit delivery charge configuration");
+assert.match(masterSql, /not coalesce\(v_product\.delivery_charge_configured,false\)/i, "013 blocks unconfigured legacy 011 default-0 rows server-side");
+assert.match(masterSql, /alter column stock drop default/i, "013 removes fixed default stock value");
+assert.match(masterSql, /if v_customer_id is null then/i, "013 enforces authenticated login before creating new orders");
+assert.match(masterSql, /revoke all on function public\.place_order\(jsonb\) from public, anon/i, "013 revokes unauthenticated anon place_order RPC execution");
+assert.match(masterSql, /v_product\.delivery_charge is null/i, "013 validates product delivery_charge configuration server-side");
+assert.match(masterSql, /create trigger orders_notify_whatsapp_cancelled/i, "013 queues customer cancellation WhatsApp update");
+assert.match(app, /AdminDeliveryManager/, "Admin Panel includes Product Delivery Charges manager");
+assert.match(app, /Login to Continue/, "Checkout enforces customer authentication before placing orders");
+assert.match(app, /compatSelect/, "My Orders recovers gracefully even before newer item columns are applied");
+assert.match(app, /markAllRead/, "Admin Panel notifications support read/unread state");
+
 for (const [name, sqlText] of [["01_structure", diagStructure], ["02_data_counts", diagData]]) {
  const query = sqlText.replace(/--[^\n]*/g, "").trim();
  assert.match(query, /^(with|select)\b/i, `Diagnostic ${name} is read-only`);
  assert.doesNotMatch(query, /^\s*(insert\s+into|update\s+\w|delete\s+from|truncate|alter\s+table|drop\s+table|create\s+table|grant\s|revoke\s)/im, `Diagnostic ${name} contains no writes`);
 }
 
-console.log("Project verification passed: schema-aligned checkout, fixed ₹50 delivery fee, atomic stock & idempotency, payment verification, guest/admin flows and read-only diagnostics.");
+console.log("Project verification passed: product-wise delivery charges, Meta WhatsApp Cloud API queue & notifications, atomic stock & idempotency, payment verification, guest/admin flows and read-only diagnostics.");

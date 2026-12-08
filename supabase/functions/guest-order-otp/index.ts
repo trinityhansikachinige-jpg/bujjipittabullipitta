@@ -56,7 +56,7 @@ Deno.serve(async (req) => {
    const {data:order,error}=await db.rpc("guest_order_after_otp",{p_reference:reference,p_phone:phone,p_session_token_hash:hash});
    if(error)throw error;
    const [{data:items},{data:payment},{data:events},{data:cancellations},{data:exchanges}]=await Promise.all([
-    db.from("order_items").select("product_name,product_image_url,size,quantity,unit_price,line_total").eq("order_id",order.id),
+    db.from("order_items").select("product_name,product_image_url,size,age,delivery_charge,quantity,unit_price,line_total").eq("order_id",order.id),
     db.from("upi_payments").select("*").eq("order_id",order.id).maybeSingle(),
     db.from("order_events").select("status,note,created_at").eq("order_id",order.id).order("created_at",{ascending:true}),
     db.from("cancellation_requests").select("id,status,reason,admin_note,created_at").eq("order_id",order.id).order("created_at",{ascending:false}),

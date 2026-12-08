@@ -1,4 +1,3 @@
-export const HOME_DELIVERY_FEE = 50;
 export const MAX_QTY_PER_PRODUCT = 20;
 export const ALLOWED_PAYMENT_METHODS = ['upi', 'upi_qr', 'cash_on_delivery', 'pay_at_store'];
 export const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
@@ -31,6 +30,62 @@ export const validateImageFile = file => {
   return { ok: true, error: '' };
 };
 
+export const MAX_PRODUCT_STOCK = 35;
+export const MAX_BULK_PRODUCTS = 200;
+export const isDeliveryChargeConfigured = product => {
+  if (product?.delivery_charge_configured === false) return false;
+  const raw = product?.delivery_charge;
+  if (raw === '' || raw === null || raw === undefined) return false;
+  const charge = Number(raw);
+  return Number.isFinite(charge) && charge >= 0;
+};
+export const STOCK_OPTIONS = Array.from({ length: MAX_PRODUCT_STOCK }, (_, index) => index + 1);
+export const KIDS_AGES = Array.from({ length: 15 }, (_, index) => `${index + 1} ${index === 0 ? 'Year' : 'Years'}`);
+export const KIDS_SIZES = ['32-34', '24-26', '26-38', '38-40', '40-42'];
+export const MENS_PANT_SIZES = ['28', '30', '32', '34', '36', '38', '40', '42', '44', '46', '48'];
+export const MENS_SHIRT_SIZES = ['S', 'M', 'L', 'XL', 'XXL', 'XXXL'];
+export const WOMENS_SIZES = ['S', 'M', 'L', 'XL', 'XXL', 'XXXL', '4XL', '5XL'];
+
+export const isPantsCategory = categoryName =>
+  /\b(pant|pants|trouser|trousers|bottom|bottoms|jean|jeans|chino|chinos)\b/i.test(String(categoryName || ''));
+
+export const sizeOptionsForProduct = (department, categoryName = '') => {
+  const dept = String(department || '').trim().toLowerCase();
+  if (dept === 'men') return isPantsCategory(categoryName) ? MENS_PANT_SIZES : MENS_SHIRT_SIZES;
+  if (dept === 'kids') return KIDS_SIZES;
+  return WOMENS_SIZES;
+};
+
+export const generateUniqueProductSlug = name => {
+  const base = String(name || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '') || 'product';
+  let suffix = '';
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    suffix = globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+  } else {
+    suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`.slice(-8);
+  }
+  return `${base.slice(0, 64)}-${suffix}`;
+};
+
+export const parseUniqueList = value => {
+  const raw = Array.isArray(value) ? value : String(value || '').split(',');
+  const seen = new Set();
+  const list = [];
+  for (const entry of raw) {
+    const cleaned = String(entry || '').trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push(cleaned);
+  }
+  return list;
+};
+
 export const hasAvailableStock = (product, requestedQty = 1) => {
   if (!product || product.active !== true) return false;
   const stock = Number(product.stock);
@@ -53,9 +108,161 @@ export const isSizeValidForProduct = (product, selectedSize) => {
   return sizes.some(size => size.toLowerCase() === normalized);
 };
 
-export const computeOrderTotals = items => {
+export const isAgeValidForProduct = (product, selectedAge) => {
+  const ages = Array.isArray(product?.age_options) ? product.age_options.map(a => String(a || '').trim()).filter(Boolean) : [];
+  if (!ages.length) return true;
+  const normalized = String(selectedAge || '').trim().toLowerCase();
+  if (!normalized) return false;
+  return ages.some(age => age.toLowerCase() === normalized);
+};
+
+export const sanitizeWhatsAppParam = (value, maxLen = 900) => {
+  const cleaned = String(value ?? '')
+    .replace(/[\r\n\t]+/g, ' | ')
+    .replace(/ {4,}/g, ' ')
+    .trim();
+  if (!cleaned) return '-';
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3)}...` : cleaned;
+};
+
+export const formatWhatsAppPhone = value => {
+  const digits = String(value || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return `91${digits}`;
+  if (digits.length === 11 && digits.startsWith('0')) return `91${digits.slice(1)}`;
+  if (digits.length >= 10 && digits.length <= 15) return digits;
+  return '';
+};
+
+export const accurateOrderPaymentStatus = (paymentMethod, paymentRow = null) => {
+  const method = String(paymentMethod || '');
+  if (method === 'upi' || method === 'upi_qr') {
+    const status = paymentRow?.status;
+    if (status === 'verified') return 'Payment Verified (Paid)';
+    if (status === 'rejected') return 'Payment Rejected - resubmit valid UTR';
+    if (status === 'pending_verification') return 'Pending Payment Verification (UTR submitted)';
+    return 'Pending Payment Verification (Awaiting UTR)';
+  }
+  if (method === 'cash_on_delivery') return 'Cash on Delivery (Unpaid until delivered)';
+  if (method === 'pay_at_store') return 'Pay at Store (Unpaid until store confirmation)';
+  return 'Pending';
+};
+
+export const validateProductInput = (row, { categories = [], isEdit = false } = {}) => {
+  const name = String(row?.name || '').trim();
+  const department = String(row?.department || '').trim().toLowerCase();
+  const price = Number(row?.price);
+  const compareRaw = row?.compare_at_price;
+  const compareAt = compareRaw === '' || compareRaw === null || compareRaw === undefined ? null : Number(compareRaw);
+  const deliveryRaw = row?.delivery_charge;
+  const deliveryBlank = deliveryRaw === '' || deliveryRaw === null || deliveryRaw === undefined;
+  const deliveryCharge = deliveryBlank ? null : Number(deliveryRaw);
+  const stockRawValue = row?.stock;
+  const stockBlank = stockRawValue === '' || stockRawValue === null || stockRawValue === undefined;
+  const stockValue = stockBlank ? Number.NaN : Number(stockRawValue);
+
+  if (!name) return { ok: false, message: 'Enter a product name' };
+  if (!Number.isFinite(price) || price <= 0) return { ok: false, message: 'Enter a valid price greater than 0' };
+  if (compareAt !== null && (!Number.isFinite(compareAt) || compareAt < 0)) {
+    return { ok: false, message: 'Compare-at price must be a valid non-negative amount' };
+  }
+  if (!isEdit && deliveryBlank) {
+    return { ok: false, message: 'Enter an Admin-configured delivery charge (enter 0 for free delivery)' };
+  }
+  if (deliveryCharge !== null && (!Number.isFinite(deliveryCharge) || deliveryCharge < 0)) {
+    return { ok: false, message: 'Enter a valid non-negative delivery charge (0 or higher)' };
+  }
+  if (!['women', 'men', 'kids'].includes(department)) {
+    return { ok: false, message: 'Select a valid department (Women, Men or Kids)' };
+  }
+  if (isEdit) {
+    if (!Number.isInteger(stockValue) || stockValue < 0 || stockValue > MAX_PRODUCT_STOCK) {
+      return { ok: false, message: `Select a stock quantity between 1 and ${MAX_PRODUCT_STOCK}` };
+    }
+  } else if (!Number.isInteger(stockValue) || stockValue < 1 || stockValue > MAX_PRODUCT_STOCK) {
+    return { ok: false, message: `Select a stock quantity between 1 and ${MAX_PRODUCT_STOCK}` };
+  }
+
+  const selectedCategory = categories.find(
+    c => c && String(c.id) === String(row?.category_id || '') && String(c.department || '').trim().toLowerCase() === department
+  );
+  if (!selectedCategory || !String(selectedCategory.name || '').trim()) {
+    return { ok: false, message: 'Select a category saved under the selected department before saving this product' };
+  }
+
+  const sizes = parseUniqueList(row?.sizes);
+  const ageOptions = department === 'kids' ? parseUniqueList(row?.age_options) : [];
+
+  return {
+    ok: true,
+    value: {
+      name,
+      department,
+      selectedCategory,
+      price,
+      compare_at_price: compareAt && compareAt > 0 ? compareAt : null,
+      delivery_charge: deliveryCharge === null ? null : Math.round(deliveryCharge * 100) / 100,
+      delivery_charge_configured: deliveryCharge !== null,
+      stock: stockValue,
+      sizes,
+      age_options: ageOptions,
+      description: String(row?.description || '').trim(),
+      featured: Boolean(row?.featured),
+      active: row?.active !== false
+    }
+  };
+};
+
+export const computeDeliveryFee = (items, products = []) => {
   if (!Array.isArray(items) || !items.length) {
-    return { subtotal: 0, deliveryFee: 0, total: 0 };
+    return { totalDeliveryFee: 0, breakdown: [], unconfiguredProducts: [] };
+  }
+  const productMap = new Map(
+    Array.isArray(products) ? products.filter(Boolean).map(p => [String(p.id), p]) : []
+  );
+  const seenProducts = new Set();
+  const breakdown = [];
+  const unconfiguredProducts = [];
+  let totalDeliveryFee = 0;
+
+  for (const item of items) {
+    if (!isUuid(item?.product_id)) continue;
+    const pid = String(item.product_id);
+    if (seenProducts.has(pid)) continue;
+    seenProducts.add(pid);
+    const product = productMap.get(pid);
+    const target = product || { delivery_charge: item?.delivery_charge, delivery_charge_configured: item?.delivery_charge_configured };
+    if (!isDeliveryChargeConfigured(target)) {
+      unconfiguredProducts.push(product?.name || item?.name || 'Product');
+      continue;
+    }
+    const charge = Number(target.delivery_charge);
+    if (!Number.isFinite(charge) || charge < 0) {
+      return { totalDeliveryFee: Number.NaN, breakdown: [], unconfiguredProducts: [product?.name || item?.name || 'Product'] };
+    }
+    const normalized = Math.round(charge * 100) / 100;
+    totalDeliveryFee += normalized;
+    breakdown.push({
+      product_id: pid,
+      name: product?.name || item?.name || 'Product',
+      delivery_charge: normalized
+    });
+  }
+
+  if (unconfiguredProducts.length > 0) {
+    return { totalDeliveryFee: Number.NaN, breakdown, unconfiguredProducts };
+  }
+
+  return {
+    totalDeliveryFee: Math.round(totalDeliveryFee * 100) / 100,
+    breakdown,
+    unconfiguredProducts: []
+  };
+};
+
+export const computeOrderTotals = (items, products = []) => {
+  if (!Array.isArray(items) || !items.length) {
+    return { subtotal: 0, deliveryFee: 0, total: 0, deliveryBreakdown: [], unconfiguredProducts: [] };
   }
   const valid = items.every(
     item =>
@@ -67,13 +274,25 @@ export const computeOrderTotals = items => {
       Number(item.price) > 0
   );
   if (!valid) {
-    return { subtotal: Number.NaN, deliveryFee: HOME_DELIVERY_FEE, total: Number.NaN };
+    return { subtotal: Number.NaN, deliveryFee: Number.NaN, total: Number.NaN, deliveryBreakdown: [], unconfiguredProducts: [] };
   }
   const subtotal = items.reduce((sum, item) => sum + Number(item.price) * Number(item.qty), 0);
+  const { totalDeliveryFee, breakdown, unconfiguredProducts } = computeDeliveryFee(items, products);
+  if (!Number.isFinite(totalDeliveryFee) || unconfiguredProducts.length > 0) {
+    return {
+      subtotal: Math.round(subtotal * 100) / 100,
+      deliveryFee: Number.NaN,
+      total: Number.NaN,
+      deliveryBreakdown: breakdown,
+      unconfiguredProducts
+    };
+  }
   return {
-    subtotal,
-    deliveryFee: HOME_DELIVERY_FEE,
-    total: subtotal + HOME_DELIVERY_FEE
+    subtotal: Math.round(subtotal * 100) / 100,
+    deliveryFee: totalDeliveryFee,
+    total: Math.round((subtotal + totalDeliveryFee) * 100) / 100,
+    deliveryBreakdown: breakdown,
+    unconfiguredProducts: []
   };
 };
 
@@ -98,8 +317,12 @@ export const validateCheckoutInput = ({
   settings,
   supabaseConfigured,
   idempotencyKey,
-  customerEmail
+  customerEmail,
+  isLoggedIn = true
 }) => {
+  if (!isLoggedIn) {
+    return { ok: false, message: 'Please log in or create an account before placing an order.' };
+  }
   if (!Array.isArray(items) || !items.length) {
     return { ok: false, message: 'Your cart is empty' };
   }
@@ -131,6 +354,12 @@ export const validateCheckoutInput = ({
       }
       if (!isSizeValidForProduct(product, item.size)) {
         return { ok: false, message: `Please select an available size for ${product.name}.` };
+      }
+      if (!isAgeValidForProduct(product, item.age)) {
+        return { ok: false, message: `Please select an available age for ${product.name}.` };
+      }
+      if (!isDeliveryChargeConfigured(product)) {
+        return { ok: false, message: `Delivery charge has not been configured yet for ${product.name}. Please contact the store before ordering.` };
       }
       const nextTotal = (productTotals.get(product.id) || 0) + Number(item.qty);
       if (nextTotal > MAX_QTY_PER_PRODUCT) {
@@ -196,7 +425,8 @@ export const validateCheckoutInput = ({
       items: items.map(x => ({
         product_id: x.product_id,
         quantity: Number(x.qty),
-        size: x.size || null
+        size: x.size || null,
+        age: x.age || null
       }))
     }
   };
