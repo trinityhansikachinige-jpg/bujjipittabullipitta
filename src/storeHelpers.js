@@ -125,6 +125,64 @@ export const sanitizeWhatsAppParam = (value, maxLen = 900) => {
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3)}...` : cleaned;
 };
 
+export const sanitizeReviewText = value =>
+  String(value ?? '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+export const validateReviewInput = ({ rating, review_text } = {}) => {
+  const numericRating = Number(rating);
+  if (!Number.isInteger(numericRating) || numericRating < 1 || numericRating > 5) {
+    return { ok: false, message: 'Select a star rating between 1 and 5.' };
+  }
+  const cleanText = sanitizeReviewText(review_text);
+  if (cleanText.length < 3) {
+    return { ok: false, message: 'Please write at least 3 characters for your review.' };
+  }
+  if (cleanText.length > 2000) {
+    return { ok: false, message: 'Review text must be 2000 characters or less.' };
+  }
+  return {
+    ok: true,
+    value: {
+      rating: numericRating,
+      review_text: cleanText
+    }
+  };
+};
+
+export const sortReviewsNewestFirst = reviews =>
+  Array.isArray(reviews)
+    ? [...reviews].sort((a, b) => new Date(b?.created_at || 0).getTime() - new Date(a?.created_at || 0).getTime())
+    : [];
+
+export const computeProductRatingStats = reviews => {
+  const breakdown = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
+  if (!Array.isArray(reviews) || !reviews.length) {
+    return { averageRating: 0, reviewCount: 0, breakdown };
+  }
+  let sum = 0;
+  let count = 0;
+  for (const r of reviews) {
+    if (!r || r.approved === false) continue;
+    const score = Number(r.rating);
+    if (!Number.isInteger(score) || score < 1 || score > 5) continue;
+    sum += score;
+    count += 1;
+    breakdown[score] += 1;
+  }
+  if (!count) {
+    return { averageRating: 0, reviewCount: 0, breakdown };
+  }
+  return {
+    averageRating: Math.round((sum / count) * 100) / 100,
+    reviewCount: count,
+    breakdown
+  };
+};
+
 export const formatWhatsAppPhone = value => {
   const digits = String(value || '').replace(/\D/g, '');
   if (!digits) return '';

@@ -5,6 +5,7 @@ import {
  ALLOWED_IMAGE_TYPES,
  availablePaymentMethods,
  computeDeliveryFee,
+ computeProductRatingStats,
  generateUniqueProductSlug,
  isAgeValidForProduct,
  isDeliveryChargeConfigured,
@@ -23,10 +24,12 @@ import {
  isSizeValidForProduct,
  isValidUtr,
  sizeOptionsForProduct,
+ sortReviewsNewestFirst,
  STOCK_OPTIONS,
  validateCheckoutInput,
  validateImageFile,
- validateProductInput
+ validateProductInput,
+ validateReviewInput
 } from './storeHelpers';
 import './theme.css';
 import './app.css';
@@ -295,6 +298,7 @@ function App(){
  const [contact,setContact]=useState({name:'',email:'',phone:'',message:''});
  const [notice,setNotice]=useState(()=>loadSavedConfirmation()?.order_reference||'');
  const [storefrontError,setStorefrontError]=useState('');
+ const [ratingSummaries,setRatingSummaries]=useState({});
  const demoMode=!supabaseConfigured;
  const isAdmin=profile?.role==='admin'; const isLoggedIn=!!session?.user;
 
@@ -319,6 +323,44 @@ function App(){
    rows.push(...batch);
    if(batch.length<pageSize)return {data:rows,error:null};
   }
+ };
+ const loadRatingSummaries=async()=>{
+  if(!supabaseConfigured||!supabase){
+   const demoReviews=readDemo('reviews',[]);
+   const grouped=new Map();
+   for(const r of demoReviews){
+    if(!r?.product_id)continue;
+    if(!grouped.has(r.product_id))grouped.set(r.product_id,[]);
+    grouped.get(r.product_id).push(r);
+   }
+   const next={};
+   for(const [pid,list] of grouped.entries()){
+    const st=computeProductRatingStats(list);
+    if(st.reviewCount>0){
+     next[pid]={
+      product_id:pid,
+      average_rating:st.averageRating,
+      review_count:st.reviewCount,
+      rating_1:st.breakdown[1],
+      rating_2:st.breakdown[2],
+      rating_3:st.breakdown[3],
+      rating_4:st.breakdown[4],
+      rating_5:st.breakdown[5]
+     };
+    }
+   }
+   setRatingSummaries(next);
+   return;
+  }
+  try{
+   const {data,error}=await supabase.rpc('get_product_rating_summaries');
+   if(error)return;
+   const next={};
+   for(const row of data||[]){
+    if(row?.product_id&&Number(row.review_count)>0)next[row.product_id]=row;
+   }
+   setRatingSummaries(next);
+  }catch{}
  };
  const loadStoreData=async()=>{
   if(!supabaseConfigured||!supabase)return;
@@ -353,6 +395,7 @@ function App(){
   if(!s.error)setShipping(s.data||[]);
   if(!st.error&&st.data)setSettings(st.data);
   setStoreLoading(false);
+  loadRatingSummaries();
  };
  useEffect(()=>{loadStoreData()},[isAdmin]);
 
@@ -924,9 +967,9 @@ function App(){
  const setPrimaryProductImage=async(product,imageRow)=>{if(!supabase)return notify('Primary image selection requires Supabase');const images=[...(product.images||[])].sort((a,b)=>(Number(a.sort_order)||0)-(Number(b.sort_order)||0));const reordered=[imageRow,...images.filter(image=>image.id!==imageRow.id)];const updates=await Promise.all(reordered.map((image,index)=>supabase.from('product_images').update({sort_order:index}).eq('id',image.id)));const failedUpdate=updates.find(result=>result.error);if(failedUpdate)return notify(failedUpdate.error.message);const {error}=await supabase.from('products').update({image_url:imageRow.url}).eq('id',product.id);if(error)return notify(error.message);setProducts(old=>old.map(p=>p.id===product.id?{...p,image_url:imageRow.url,images:reordered.map((image,index)=>({...image,sort_order:index}))}:p));notify('Main product image updated')};
 
  const saveContact=async(e)=>{e.preventDefault();try{if(!supabase)throw new Error('Supabase is not configured. Your message was not sent.');const {error}=await supabase.from('contact_messages').insert({name:contact.name.trim(),email:contact.email.trim()||null,phone:contact.phone.trim()||null,message:contact.message.trim()});if(error)throw error;notify('Thank you. Your message has been received.');setContact({name:'',email:'',phone:'',message:''})}catch(e){notify(e.message)}};
- const sendCancelDecision=async(id,approved,note='')=>{try{if(!supabase)throw new Error('Admin request processing requires Supabase configuration.');const {error}=await supabase.rpc('review_cancellation_request',{p_request_id:id,p_approved:approved,p_admin_note:note});if(error)throw error;notify(approved?'Cancellation approved':'Cancellation rejected');await Promise.all([fetchOrders(),fetchAdminRequests(),loadStoreData()])}catch(e){notify(e.message);throw e}};
+ const sendCancelDecision=async(id,approved,note='')=>{try{if(!supabase)throw new Error('Admin request processing requires Supabase configuration.');const {error}=await supabase.rpc('review_cancellation_request',{p_request_id:id,p_approved:approved,p_admin_note:note});if(error)throw error;notify(approved?'Cancellation approved':'Cancellation rejected');if(approved){Promise.resolve().then(()=>invokeEdge('send-whatsapp-notifications',{})).catch(()=>{})}await Promise.all([fetchOrders(),fetchAdminRequests(),loadStoreData()])}catch(e){notify(e.message);throw e}};
 
- const productGrid=(items)=>storeLoading?<div className="empty product-empty"><p>Loading collection…</p></div>:items.length?<div className="product-grid">{items.map(p=>{const image=productImageUrls(p)[0];const outOfStock=p.stock!==undefined&&p.stock!==null&&Number(p.stock)<=0;return <article className="product-card" key={p.id}>{image&&<button className="product-image" onClick={()=>{setSelected(p);go('/product/'+(p.slug||p.id))}}><img src={image} alt={p.name} onError={removeUnavailableProductImage}/>{outOfStock?<span className="product-tag">OUT OF STOCK</span>:p.featured&&<span className="product-tag">FEATURED</span>}</button>}<div className="product-info">{outOfStock&&!image?<span className="product-tag text-tag">OUT OF STOCK</span>:p.featured&&!image&&<span className="product-tag text-tag">FEATURED</span>}<div className="muted small">{[p.department,p.category].filter(Boolean).join(' · ')||'Collection'}</div><h3>{p.name}</h3><div className="price">{money(p.price)} {p.compare_at_price>p.price&&<del>{money(p.compare_at_price)}</del>}</div><button className="btn btn-outline" onClick={()=>{setSelected(p);go('/product/'+(p.slug||p.id))}}>VIEW DETAILS</button></div></article>})}</div>:<div className="empty product-empty"><span className="empty-mark" aria-hidden="true"></span><h3>Our first collection is on its way</h3><p>We are preparing the first pieces for the store. Please check back soon.</p></div>;
+ const productGrid=(items)=>storeLoading?<div className="empty product-empty"><p>Loading collection…</p></div>:items.length?<div className="product-grid">{items.map(p=>{const image=productImageUrls(p)[0];const outOfStock=p.stock!==undefined&&p.stock!==null&&Number(p.stock)<=0;const ratingSummary=ratingSummaries[p.id];return <article className="product-card" key={p.id}>{image&&<button className="product-image" onClick={()=>{setSelected(p);go('/product/'+(p.slug||p.id))}}><img src={image} alt={p.name} onError={removeUnavailableProductImage}/>{outOfStock?<span className="product-tag">OUT OF STOCK</span>:p.featured&&<span className="product-tag">FEATURED</span>}</button>}<div className="product-info">{outOfStock&&!image?<span className="product-tag text-tag">OUT OF STOCK</span>:p.featured&&!image&&<span className="product-tag text-tag">FEATURED</span>}<div className="muted small">{[p.department,p.category].filter(Boolean).join(' · ')||'Collection'}</div><h3>{p.name}</h3>{ratingSummary&&Number(ratingSummary.review_count)>0&&<StarRatingDisplay average={ratingSummary.average_rating} count={ratingSummary.review_count} compact/>}<div className="price">{money(p.price)} {p.compare_at_price>p.price&&<del>{money(p.compare_at_price)}</del>}</div><button className="btn btn-outline" onClick={()=>{setSelected(p);go('/product/'+(p.slug||p.id))}}>VIEW DETAILS</button></div></article>})}</div>:<div className="empty product-empty"><span className="empty-mark" aria-hidden="true"></span><h3>Our first collection is on its way</h3><p>We are preparing the first pieces for the store. Please check back soon.</p></div>;
 
  const header=<><div className="announcement"><span>THOUGHTFULLY CURATED · MADE FOR EVERY MOMENT</span><span className="announcement-mark">✦</span> WELCOME TO SATYA SAI CLOTH STORE</div><header className="masthead"><button className="mobile-menu-toggle" aria-label={mobileMenuOpen?'Close navigation':'Open navigation'} aria-expanded={mobileMenuOpen} onClick={()=>setMobileMenuOpen(!mobileMenuOpen)}><span/><span/><span/></button><button className="wordmark" onClick={()=>go('/')}><span>Bulli Pitta Bujji Pitta</span><small>SATYA SAI CLOTH STORE</small></button><div className="header-actions"><button aria-label="Search products" onClick={()=>go('/shop')}><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg></button><button aria-label="Customer account" onClick={()=>go(isLoggedIn?'/account':'/login')}><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 21c.5-4 3-6 7-6s6.5 2 7 6"/></svg></button><button className="bag-action" aria-label={`My Cart, ${cartCount} items`} onClick={()=>go('/cart')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h14l1 13H4L5 8Z"/><path d="M9 9V6a3 3 0 0 1 6 0v3"/></svg><span className="cart-count">{cartCount}</span></button></div></header><nav className={`main-nav${mobileMenuOpen?' is-open':''}`} aria-label="Main navigation"><button onClick={()=>{setFilter('women');setCategoryFilter('all');go('/shop')}}>WOMEN</button><button onClick={()=>{setFilter('men');setCategoryFilter('all');go('/shop')}}>MEN</button><button onClick={()=>{setFilter('kids');setCategoryFilter('all');go('/shop')}}>KIDS</button><button onClick={()=>{setFilter('all');setCategoryFilter('all');setSearch('');go('/shop')}}>NEW ARRIVALS</button></nav></>;
  let content=null;
@@ -942,7 +985,7 @@ function App(){
  if(route==='/order-confirmation'&&(!confirmationOrder?.id||!notice)){content=<main className="page narrow empty"><SectionTitle eyebrow="ORDER STATUS" title="Confirmation unavailable"/><p>We can only show an order confirmation after Supabase confirms that the order was saved.</p><button className="btn" onClick={()=>go('/cart')}>RETURN TO MY CART</button></main>}
  else if(route==='/'||route==='/home'){content=<><section className="hero"><div className="hero-content"><p className="eyebrow">SATYA SAI CLOTH STORE <span>✦</span> OUR COLLECTION</p><h1>The secret of great style is to feel good in what you wear</h1><p>Discover lovely styles for every age, every occasion and every little moment.</p><div className="hero-actions"><button className="btn btn-hero" onClick={()=>{setFilter('women');setCategoryFilter('all');go('/shop')}}>SHOP WOMEN'S COLLECTION <span aria-hidden="true">↗</span></button><button className="hero-link" onClick={()=>{setFilter('all');setCategoryFilter('all');go('/shop')}}>EXPLORE ALL COLLECTIONS <span aria-hidden="true">→</span></button></div><div className="hero-caption"><span className="hero-caption-line"/><span>THOUGHTFULLY CHOSEN. BEAUTIFULLY WORN.</span></div></div><div className="hero-index"><span>01</span><i/> A NEW SEASON OF STYLE</div></section><section className="home-band collection-section reveal"><div className="wrap"><SectionTitle eyebrow="CURATED WITH LOVE" title="Women’s Collection"/>{categoryCards('women')}</div></section><section className="home-white collection-section reveal"><div className="wrap"><SectionTitle eyebrow="TIMELESS, REFINED" title="Men’s Collection"/>{categoryCards('men')}</div></section><section className="home-band collection-section reveal"><div className="wrap"><SectionTitle eyebrow="LITTLE MOMENTS, BIG STYLE" title="Kids’ Collection"/>{categoryCards('kids')}</div></section><section className="home-white collection-section reveal"><div className="wrap"><SectionTitle eyebrow="JUST ARRIVED" title="New Arrivals"/>{productGrid(activeProducts.filter(p=>p.featured).concat(activeProducts.filter(p=>!p.featured)).slice(0,8))}</div></section><section className="contact-banner reveal"><div><p className="eyebrow">HERE FOR YOU</p><h2>We'd love to hear from you.</h2><p>Questions about a piece or an order? We're happy to help.</p></div><div className="contact-banner-actions"><button className="btn btn-light" onClick={()=>go('/contact')}>GET IN TOUCH <span aria-hidden="true">↗</span></button>{settings.whatsapp_number&&<a className="contact-whatsapp" href={`https://wa.me/${String(settings.whatsapp_number).replace(/\D/g,'')}`} target="_blank" rel="noreferrer">CHAT ON WHATSAPP <span aria-hidden="true">↗</span></a>}</div></section><section className="thanks"><p>✦ &nbsp; MADE FOR EVERY MOMENT &nbsp; ✦</p><h2>Thank you for shopping with us</h2><span>With love, Satya Sai Clothing Store</span></section></>}
  else if(route==='/shop'){const shopCategories=filter==='all'?['women','men','kids'].flatMap(d=>categoriesForDepartment(d)):categoriesForDepartment(filter);const selectedCategory=shopCategories.find(c=>c&&typeof c==='object'&&((c.slug||slugify(c.name))===categoryFilter||slugify(c.slug||c.name)===categoryFilter));const searchTerm=search.trim().toLowerCase();content=<main className="page"><SectionTitle eyebrow="FIND YOUR STYLE" title="Shop All"/><div className="filters"><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search products"/><select value={filter} onChange={e=>{setFilter(e.target.value);setCategoryFilter('all')}}><option value="all">All departments</option><option value="women">Women</option><option value="men">Men</option><option value="kids">Kids</option></select><select value={categoryFilter} onChange={e=>setCategoryFilter(e.target.value)}><option value="all">All categories</option>{shopCategories.map(c=><option key={c.id||c.slug} value={c.slug||slugify(c.name)}>{c.name}</option>)}</select></div>{productGrid(activeProducts.filter(p=>(filter==='all'||normalizeDept(p.department)===filter)&&(!searchTerm||p.name.toLowerCase().includes(searchTerm)||String(p.category||'').toLowerCase().includes(searchTerm))&&(categoryFilter==='all'||productMatchesCategory(p,selectedCategory,categoryFilter))))}</main>}
- else if(route.startsWith('/product/')){const p=selected||activeProducts.find(x=>x.slug===route.split('/')[2]||x.id===route.split('/')[2]);const outOfStock=p&&p.stock!==undefined&&p.stock!==null&&Number(p.stock)<=0;const lowStock=p&&p.stock!==undefined&&p.stock!==null&&Number(p.stock)>0&&Number(p.stock)<=5;const pAges=parseUniqueList(p?.age_options||[]);const pSizes=parseUniqueList(p?.sizes||[]);const pDelConfigured=isDeliveryChargeConfigured(p);const pDelivery=pDelConfigured?Number(p.delivery_charge):Number.NaN;content=storeLoading&&!p?<main className="page"><p>Loading product…</p></main>:p?<main className={"page product-detail"+(productImageUrls(p).length?" has-photo":"")}><ProductGallery product={p}/><div><p className="eyebrow">{[p.department,p.category].filter(Boolean).join(' · ')||'COLLECTION'}</p><h1>{p.name}</h1><p className="price big">{money(p.price)} {p.compare_at_price>p.price&&<del>{money(p.compare_at_price)}</del>}</p><p className="muted small">Delivery charge: <b>{pDelConfigured?(pDelivery===0?'Free (₹0)':money(pDelivery)):'Not configured yet by Admin'}</b>{pDelConfigured?' · Charged once per distinct product':''}</p><p>{p.description}</p>{p.fabric_care&&<p className="muted small">{p.fabric_care}</p>}{outOfStock&&<p className="payment-status rejected">Out of Stock</p>}{lowStock&&<p className="muted small">Only {p.stock} left in stock</p>}{pAges.length>0&&<label>Choose age <select id="product-age" value={detailAge} onChange={e=>setDetailAge(e.target.value)}><option value="">Select age</option>{pAges.map(a=><option key={a} value={a}>{a}</option>)}</select></label>}{pSizes.length>0&&<label>Choose size <select id="product-size" value={detailSize} onChange={e=>setDetailSize(e.target.value)}><option value="">Select size</option>{pSizes.map(s=><option key={s} value={s}>{s}</option>)}</select></label>}<div className="product-actions"><button className="btn" disabled={outOfStock} onClick={()=>{if(!detailAge&&pAges.length>0)return notify('Please select an age');if(!detailSize&&pSizes.length>0)return notify('Please select a size');buyNow(p,detailSize,detailAge)}}>BUY NOW</button><button className="btn btn-outline" disabled={outOfStock} onClick={()=>{if(!detailAge&&pAges.length>0)return notify('Please select an age');if(!detailSize&&pSizes.length>0)return notify('Please select a size');add(p,detailSize,detailAge)}}>ADD TO MY CART</button></div></div></main>:<main className="page empty"><p>This product is sold out or no longer available.</p><button className="btn" onClick={()=>go('/shop')}>BROWSE SHOP</button></main>}
+ else if(route.startsWith('/product/')){const p=selected||activeProducts.find(x=>x.slug===route.split('/')[2]||x.id===route.split('/')[2]);const outOfStock=p&&p.stock!==undefined&&p.stock!==null&&Number(p.stock)<=0;const lowStock=p&&p.stock!==undefined&&p.stock!==null&&Number(p.stock)>0&&Number(p.stock)<=5;const pAges=parseUniqueList(p?.age_options||[]);const pSizes=parseUniqueList(p?.sizes||[]);const pDelConfigured=isDeliveryChargeConfigured(p);const pDelivery=pDelConfigured?Number(p.delivery_charge):Number.NaN;const pSummary=p?ratingSummaries[p.id]:null;content=storeLoading&&!p?<main className="page"><p>Loading product…</p></main>:p?<main className={"page product-detail"+(productImageUrls(p).length?" has-photo":"")}><ProductGallery product={p}/><div><p className="eyebrow">{[p.department,p.category].filter(Boolean).join(' · ')||'COLLECTION'}</p><h1>{p.name}</h1>{pSummary&&Number(pSummary.review_count)>0&&<StarRatingDisplay average={pSummary.average_rating} count={pSummary.review_count}/>}<p className="price big">{money(p.price)} {p.compare_at_price>p.price&&<del>{money(p.compare_at_price)}</del>}</p><p className="muted small">Delivery charge: <b>{pDelConfigured?(pDelivery===0?'Free (₹0)':money(pDelivery)):'Not configured yet by Admin'}</b>{pDelConfigured?' · Charged once per distinct product':''}</p><p>{p.description}</p>{p.fabric_care&&<p className="muted small">{p.fabric_care}</p>}{outOfStock&&<p className="payment-status rejected">Out of Stock</p>}{lowStock&&<p className="muted small">Only {p.stock} left in stock</p>}{pAges.length>0&&<label>Choose age <select id="product-age" value={detailAge} onChange={e=>setDetailAge(e.target.value)}><option value="">Select age</option>{pAges.map(a=><option key={a} value={a}>{a}</option>)}</select></label>}{pSizes.length>0&&<label>Choose size <select id="product-size" value={detailSize} onChange={e=>setDetailSize(e.target.value)}><option value="">Select size</option>{pSizes.map(s=><option key={s} value={s}>{s}</option>)}</select></label>}<div className="product-actions"><button className="btn" disabled={outOfStock} onClick={()=>{if(!detailAge&&pAges.length>0)return notify('Please select an age');if(!detailSize&&pSizes.length>0)return notify('Please select a size');buyNow(p,detailSize,detailAge)}}>BUY NOW</button><button className="btn btn-outline" disabled={outOfStock} onClick={()=>{if(!detailAge&&pAges.length>0)return notify('Please select an age');if(!detailSize&&pSizes.length>0)return notify('Please select a size');add(p,detailSize,detailAge)}}>ADD TO MY CART</button></div></div><ProductReviewsSection product={p} supabase={supabase} session={session} isLoggedIn={isLoggedIn} demoMode={demoMode} notify={notify} onGoLogin={()=>go('/login')} onSummaryChanged={loadRatingSummaries}/></main>:<main className="page empty"><p>This product is sold out or no longer available.</p><button className="btn" onClick={()=>go('/shop')}>BROWSE SHOP</button></main>}
  else if(route==='/cart'||route==='/bag')content=<main className="page"><SectionTitle eyebrow="YOUR SELECTION" title="My Cart"/>{cart.length?<div className="bag-layout"><div>{cartItems.map(x=>{const maxForItem=maxPurchasableQty(x);const unavailable=supabaseConfigured&&!storeLoading&&(x.active!==true||!Number.isFinite(Number(x.price))||maxForItem<=0);const variantLabel=[x.size,x.age].filter(Boolean).join(' · ');const itemDelConfigured=isDeliveryChargeConfigured(x);const itemDel=itemDelConfigured?Number(x.delivery_charge):Number.NaN;return <div className="bag-row" key={x.key}>{x.image_url&&<img src={x.image_url} alt={x.name} onError={removeUnavailableProductImage}/>}<div className="grow"><b>{x.name}</b>{variantLabel&&<p className="muted">{variantLabel}</p>}<p>{money(x.price)} <span className="muted small">· Delivery: {itemDelConfigured?(itemDel===0?'Free (₹0)':`${money(itemDel)} (once per product)`):'Not configured by store'}</span></p>{unavailable&&<p className="muted small">Currently unavailable or out of stock — please remove this item.</p>}<div className="qty"><button aria-label={`Decrease quantity for ${x.name}`} disabled={x.qty<=1} onClick={()=>qty(x.key,x.qty-1)}>−</button><span>{x.qty}</span><button aria-label={`Increase quantity for ${x.name}`} disabled={unavailable||x.qty>=maxForItem} onClick={()=>qty(x.key,x.qty+1)}>+</button><button className="link" onClick={()=>remove(x.key)}>Remove</button></div></div><b>{money(x.price*x.qty)}</b></div>})}</div><aside className="summary"><h3>Order Summary</h3><p>Subtotal <b>{money(subtotal)}</b></p>{cartDeliveryBreakdown.map(d=><p key={d.product_id} className="muted small"><span>Delivery · {d.name}</span><span>{d.delivery_charge===0?'Free (₹0)':money(d.delivery_charge)}</span></p>)}<p>Delivery Charges <b>{cartDeliveryMissing.length?'Not configured':cartDeliveryFee===0?'Free (₹0)':money(cartDeliveryFee)}</b></p><hr/><p>Final Total <b>{cartDeliveryMissing.length?'Unavailable':money(subtotal+cartDeliveryFee)}</b></p>{cartDeliveryMissing.length>0&&<div className="checkout-error" role="alert">Delivery charge has not been configured by the store for {cartDeliveryMissing.join(', ')}. Checkout cannot proceed until configured.</div>}<button className="btn" disabled={cartDeliveryMissing.length>0} onClick={()=>{setBuyNowItem(null);setCheckoutError('');if(!isLoggedIn)setPostAuthRedirect('/checkout');go('/checkout')}}>CONTINUE TO CHECKOUT</button><p className="muted small">{isLoggedIn?'Signed in and ready to check out.':'Login or create an account is required at the next step (your cart will be preserved).'}</p></aside></div>:<div className="empty"><h2>Your cart is waiting</h2><p>Explore our collections and find something lovely.</p><button className="btn" onClick={()=>go('/shop')}>EXPLORE COLLECTION</button></div>}</main>;
  else if(route==='/checkout')content=!authReady?<main className="page narrow"><p className="muted">Checking your account session…</p></main>:!isLoggedIn?<main className="page narrow empty"><SectionTitle eyebrow="CUSTOMER LOGIN REQUIRED" title="Login to Continue"/><p className="muted">Please log in or create a customer account before placing your order. Your cart items, selected sizes, and ages will stay preserved.</p><div className="product-actions" style={{justifyContent:'center'}}><button className="btn" onClick={()=>{setPostAuthRedirect('/checkout');setLoginMode('customer');go('/login')}}>LOGIN</button><button className="btn btn-outline" onClick={()=>{setPostAuthRedirect('/checkout');setLoginMode('register');go('/login')}}>CREATE ACCOUNT</button></div><button className="link" onClick={()=>go('/cart')}>Back to My Cart</button></main>:<main className="page narrow"><SectionTitle eyebrow="ALMOST YOURS" title="Checkout"/><p className="muted">Signed in as <b>{session.user.email}</b>. Product-wise delivery charges apply once per distinct product.</p><form className="form" noValidate onSubmit={placeOrder}>{checkoutError&&<div className="checkout-error" role="alert">{checkoutError}</div>}<div className="form-grid"><label>Full name<input required maxLength="100" autoComplete="name" value={checkout.name} onChange={e=>{setCheckout({...checkout,name:e.target.value});setCheckoutError('')}}/></label><label>Mobile number<input required inputMode="tel" autoComplete="tel" value={checkout.phone} onChange={e=>{setCheckout({...checkout,phone:e.target.value});setCheckoutError('')}}/></label></div><label>Full delivery address<textarea required autoComplete="street-address" value={checkout.address} onChange={e=>{setCheckout({...checkout,address:e.target.value});setCheckoutError('')}}/></label><div className="form-grid"><label>City<input required autoComplete="address-level2" value={checkout.city} onChange={e=>{setCheckout({...checkout,city:e.target.value});setCheckoutError('')}}/></label><label>State<input required autoComplete="address-level1" value={checkout.state} onChange={e=>{setCheckout({...checkout,state:e.target.value});setCheckoutError('')}}/></label><label>PIN code<input required inputMode="numeric" maxLength="6" pattern="[0-9]{6}" autoComplete="postal-code" value={checkout.pincode} onChange={e=>{setCheckout({...checkout,pincode:e.target.value.replace(/\D/g,'').slice(0,6)});setCheckoutError('')}}/></label></div><label>Payment option<select required value={checkout.payment_method} onChange={e=>{setCheckout({...checkout,payment_method:e.target.value});setCheckoutError('')}}>{paymentMethods.map(method=><option key={method} value={method}>{PAYMENT_METHOD_LABELS[method]}</option>)}</select></label>{checkout.payment_method==='upi'&&<div className="payment-details"><h3>UPI Payment</h3>{settings.upi_id?<><p>UPI ID: <b>{settings.upi_id}</b></p>{settings.upi_payee_name&&<p>Payee: {settings.upi_payee_name}</p>}<p className="muted">Complete the payment in your UPI app, then submit the UTR after order placement. Payment remains pending until the store confirms it.</p></>:<p className="muted">UPI payment is not configured by the store yet.</p>}</div>}{checkout.payment_method==='cash_on_delivery'&&<div className="payment-details"><h3>Cash on Delivery</h3><p className="muted">Pay in cash when your order is delivered. Your final total includes the configured delivery charges shown in Order Summary.</p></div>}{checkout.payment_method==='pay_at_store'&&<div className="payment-details"><h3>Pay at Store</h3><p className="muted">Your order remains unpaid until store staff confirms receipt. This payment option does not change your delivery details or delivery total.</p></div>}{checkout.payment_method==='upi_qr'&&<div className="payment-details"><h3>QR Code Payment</h3>{settings.upi_qr_image_url?<img className="upi-qr" src={settings.upi_qr_image_url} alt="Store UPI QR code"/>:<p className="muted">QR payment is not configured by the store yet.</p>}<p>{settings.upi_payee_name&&<>Payee: <b>{settings.upi_payee_name}</b><br/></>}{settings.upi_id&&<>UPI ID: <b>{settings.upi_id}</b></>}</p><p className="muted">Payment remains pending until confirmed by the store.</p></div>}<div className="summary"><h3>Order Summary</h3>{checkoutItems.map(item=><p key={item.key}><span>{item.name}{formatItemVariant(item)} × {item.qty}</span><b>{money(item.price*item.qty)}</b></p>)}<p>Subtotal <b>{money(checkoutSubtotal)}</b></p>{checkoutDeliveryBreakdown.map(d=><p key={d.product_id} className="muted small"><span>Delivery · {d.name}</span><span>{d.delivery_charge===0?'Free (₹0)':money(d.delivery_charge)}</span></p>)}<p>Delivery Charges <b>{checkoutDeliveryMissing.length?'Not configured':checkoutDeliveryFee===0?'Free (₹0)':money(checkoutDeliveryFee)}</b></p><hr/><p>Final Total <b>{checkoutDeliveryMissing.length||!Number.isFinite(checkoutSubtotal)?'Unavailable':money(checkoutSubtotal+checkoutDeliveryFee)}</b></p><p className="muted small">Delivery charge applies once per distinct product regardless of quantity.</p></div><button type="submit" className="btn" disabled={placingOrder||busy||checkoutDeliveryMissing.length>0||(!(buyNowItem||cart.length))}>{placingOrder||busy?'PLACING ORDER…':'PLACE ORDER'}</button></form></main>;
  else if(route==='/order-confirmation')content=(
@@ -1190,6 +1233,188 @@ function ProductVariantPicker({department,categoryName,sizes,ageOptions,onSizesC
    </label>
   </div>}
  </div>;
+}
+
+function StarRatingDisplay({average=0,count=0,compact=false}){
+ const numericCount=Number(count)||0;
+ const numericAvg=Number(average)||0;
+ if(numericCount<=0||numericAvg<=0)return null;
+ const rounded=Math.round(numericAvg);
+ return <div className="card-rating" aria-label={`Rated ${numericAvg.toFixed(1)} out of 5 from ${numericCount} review${numericCount===1?'':'s'}`}>
+  <span className="star-rating" aria-hidden="true">
+   {[1,2,3,4,5].map(star=><svg key={star} className={`star-icon ${star<=rounded?'filled':'empty'}`} viewBox="0 0 24 24"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.3l-5.9 3.2 1.2-6.5L2.5 9.4l6.6-.9L12 2.5z"/></svg>)}
+  </span>
+  <span className="rating-score">{numericAvg.toFixed(1)}</span>
+  <span className="rating-count">{compact?`(${numericCount})`:`(${numericCount} review${numericCount===1?'':'s'})`}</span>
+ </div>;
+}
+
+function ProductReviewsSection({product,supabase,session,isLoggedIn,demoMode,notify,onGoLogin,onSummaryChanged}){
+ const [reviews,setReviews]=useState([]);
+ const [loading,setLoading]=useState(true);
+ const [eligibility,setEligibility]=useState({eligible:false,already_reviewed:false,reason:''});
+ const [ratingInput,setRatingInput]=useState(5);
+ const [reviewText,setReviewText]=useState('');
+ const [submitting,setSubmitting]=useState(false);
+ const [editingReviewId,setEditingReviewId]=useState(null);
+
+ const loadReviews=async()=>{
+  if(!product?.id){setReviews([]);setLoading(false);return}
+  if(demoMode||!supabase){
+   const stored=readDemo('reviews',[]).filter(r=>r.product_id===product.id);
+   setReviews(sortReviewsNewestFirst(stored));
+   setEligibility({eligible:false,already_reviewed:false,reason:'Connect Supabase and complete a purchase to submit customer reviews.'});
+   setLoading(false);
+   return;
+  }
+  setLoading(true);
+  try{
+   const {data,error}=await supabase
+    .from('product_reviews')
+    .select('id,product_id,customer_id,reviewer_name,rating,review_text,approved,created_at,updated_at')
+    .eq('product_id',product.id)
+    .order('created_at',{ascending:false});
+   if(!error){
+    setReviews(sortReviewsNewestFirst(data||[]));
+   }else{
+    setReviews([]);
+   }
+   if(isLoggedIn){
+    const {data:eligData,error:eligErr}=await supabase.rpc('can_customer_review_product',{p_product_id:product.id});
+    if(!eligErr&&eligData){
+     setEligibility(eligData);
+    }else{
+     setEligibility({eligible:false,already_reviewed:false,reason:'Review submission requires a completed purchase of this product.'});
+    }
+   }else{
+    setEligibility({eligible:false,already_reviewed:false,reason:'Sign in with an account that completed a purchase of this product to write a review.'});
+   }
+  }catch{
+   setReviews([]);
+  }finally{
+   setLoading(false);
+  }
+ };
+
+ useEffect(()=>{
+  setEditingReviewId(null);
+  setReviewText('');
+  setRatingInput(5);
+  loadReviews();
+ },[product?.id,session?.user?.id,isLoggedIn]);
+
+ const stats=computeProductRatingStats(reviews);
+ const ownReview=isLoggedIn&&session?.user?.id?reviews.find(r=>r.customer_id===session.user.id):null;
+
+ const handleReviewSubmit=async e=>{
+  e.preventDefault();
+  if(submitting||!supabase)return;
+  const check=validateReviewInput({rating:ratingInput,review_text:reviewText});
+  if(!check.ok){notify(check.message);return}
+  setSubmitting(true);
+  try{
+   if(editingReviewId){
+    const {error}=await supabase.rpc('update_product_review',{p_review_id:editingReviewId,p_rating:check.value.rating,p_review_text:check.value.review_text});
+    if(error)throw error;
+    notify('Your review has been updated');
+    setEditingReviewId(null);
+   }else{
+    const {error}=await supabase.rpc('submit_product_review',{p_product_id:product.id,p_rating:check.value.rating,p_review_text:check.value.review_text});
+    if(error)throw error;
+    notify('Thank you! Your review has been published.');
+   }
+   setReviewText('');
+   setRatingInput(5);
+   await loadReviews();
+   onSummaryChanged?.();
+  }catch(err){
+   notify(err?.message||'Unable to save your review');
+  }finally{
+   setSubmitting(false);
+  }
+ };
+
+ const handleDeleteReview=async reviewId=>{
+  if(!supabase||submitting||!confirm('Delete your review for this product?'))return;
+  setSubmitting(true);
+  try{
+   const {error}=await supabase.rpc('delete_product_review',{p_review_id:reviewId});
+   if(error)throw error;
+   notify('Review removed');
+   setEditingReviewId(null);
+   setReviewText('');
+   await loadReviews();
+   onSummaryChanged?.();
+  }catch(err){
+   notify(err?.message||'Unable to delete review');
+  }finally{
+   setSubmitting(false);
+  }
+ };
+
+ return <section className="reviews-section" aria-label="Customer Reviews">
+  <SectionTitle eyebrow="VERIFIED BUYER FEEDBACK" title="Customer Reviews"/>
+  <div className="reviews-layout">
+   <div className="reviews-summary-card">
+    {stats.reviewCount>0?<>
+     <div className="reviews-avg-row">
+      <span className="reviews-avg-num">{stats.averageRating.toFixed(1)}</span>
+      <div>
+       <StarRatingDisplay average={stats.averageRating} count={stats.reviewCount}/>
+       <small className="muted">{stats.reviewCount} verified customer review{stats.reviewCount===1?'':'s'}</small>
+      </div>
+     </div>
+     <div className="reviews-breakdown">
+      {[5,4,3,2,1].map(star=>{
+       const count=stats.breakdown[star]||0;
+       const pct=stats.reviewCount?Math.round((count/stats.reviewCount)*100):0;
+       return <div className="breakdown-row" key={star}>
+        <span>{star} ★</span>
+        <div className="breakdown-track" aria-hidden="true"><div className="breakdown-fill" style={{width:`${pct}%`}}/></div>
+        <span>{count}</span>
+       </div>;
+      })}
+     </div>
+    </>:<p className="muted">No customer reviews yet for this piece. Reviews appear here after verified customers receive their orders.</p>}
+   </div>
+   <div className="reviews-main">
+    {(eligibility.eligible||editingReviewId)?<form className="form review-form-card" onSubmit={handleReviewSubmit}>
+     <h3>{editingReviewId?'Update Your Review':'Write a Customer Review'}</h3>
+     <div className="star-picker" role="group" aria-label="Choose star rating">
+      {[1,2,3,4,5].map(star=><button type="button" key={star} className={`star-pick-btn${ratingInput===star?' active':''}`} aria-pressed={ratingInput===star} onClick={()=>setRatingInput(star)}>{star} ★</button>)}
+     </div>
+     <label>Your review
+      <textarea minLength={3} maxLength={2000} required placeholder="Share fit, fabric, and quality details…" value={reviewText} onChange={e=>setReviewText(e.target.value)}/>
+     </label>
+     <div className="review-card-actions">
+      <button type="submit" className="btn" disabled={submitting}>{submitting?'SAVING…':editingReviewId?'SAVE REVIEW CHANGES':'SUBMIT REVIEW'}</button>
+      {editingReviewId&&<button type="button" className="link" onClick={()=>{setEditingReviewId(null);setReviewText('');setRatingInput(5)}}>Cancel edit</button>}
+     </div>
+    </form>:<div className="review-form-card">
+     <p className="muted small">{eligibility.reason||'Only customers with a delivered purchase of this product can submit a review.'}</p>
+     {!isLoggedIn&&<button type="button" className="btn btn-outline" onClick={onGoLogin}>SIGN IN TO REVIEW</button>}
+    </div>}
+    <div className="reviews-list">
+     {loading?<p className="muted">Loading reviews…</p>:reviews.length?reviews.map(r=><article className="review-card" key={r.id}>
+      <div className="review-card-head">
+       <div className="review-card-meta">
+        <b>{r.reviewer_name||'Verified Buyer'}</b>
+        <span className="star-rating" aria-label={`${r.rating} out of 5 stars`}>
+         {[1,2,3,4,5].map(star=><svg key={star} className={`star-icon ${star<=Number(r.rating)?'filled':'empty'}`} viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.3l-5.9 3.2 1.2-6.5L2.5 9.4l6.6-.9L12 2.5z"/></svg>)}
+        </span>
+       </div>
+       <small className="muted">{r.created_at?new Date(r.created_at).toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'}):''}</small>
+      </div>
+      <p className="review-card-body">{r.review_text}</p>
+      {ownReview&&ownReview.id===r.id&&!editingReviewId&&<div className="review-card-actions">
+       <button type="button" className="link" onClick={()=>{setEditingReviewId(r.id);setRatingInput(Number(r.rating)||5);setReviewText(r.review_text||'')}}>Edit review</button>
+       <button type="button" className="link" onClick={()=>handleDeleteReview(r.id)}>Delete review</button>
+      </div>}
+     </article>):null}
+    </div>
+   </div>
+  </div>
+ </section>;
 }
 
 function SectionTitle({eyebrow,title}){return <div className="section-title"><p>{eyebrow}</p><h2>{title}</h2><span>✿</span></div>}
@@ -1460,7 +1685,16 @@ function AdminNotifications({supabase,notify}){
     <b>{w.event_type} ({w.recipient_role}) · {w.payload?.order_reference||w.order_id}</b>
     <small>{w.recipient_phone?`To: ${w.recipient_phone} · `:''}{w.payload?.customer_name?`${w.payload.customer_name} · `:''}{w.payload?.payment_method_label||''} ({w.payload?.payment_status||''}) · Total: {money(w.payload?.total)} · {new Date(w.created_at).toLocaleString()}</small>
    </span>
-   <small>{w.sent_at?`WhatsApp sent${w.provider_message_id?` (ID: ${w.provider_message_id})`:''}`:w.last_error?`WhatsApp failed (attempt ${w.attempts||1}): ${w.last_error}`:`WhatsApp ${w.status||'queued'}`}</small>
+   <small>{(() => {
+    const st = String(w.delivery_status || w.status || 'queued').toLowerCase();
+    if (st === 'delivered') return `Delivered on WhatsApp${w.provider_message_id ? ` (ID: ${w.provider_message_id})` : ''}`;
+    if (st === 'read') return `Read on WhatsApp${w.provider_message_id ? ` (ID: ${w.provider_message_id})` : ''}`;
+    if (w.sent_at || st === 'accepted' || st === 'sent') {
+     return `Accepted by Meta API${w.provider_message_id ? ` (ID: ${w.provider_message_id})` : ''}${w.last_error ? ` · Note: ${w.last_error}` : ''}`;
+    }
+    if (w.last_error || st === 'failed') return `WhatsApp failed (attempt ${w.attempts || 1}): ${w.last_error || 'Delivery failed'}`;
+    return `WhatsApp ${st}`;
+   })()}</small>
   </div>)}
   {!waError&&!waRows.length&&<p className="muted small">No WhatsApp notifications yet.</p>}
   <h3>Email & Admin Panel Notifications {unreadCount>0?`(${unreadCount} unread)`:''}</h3>

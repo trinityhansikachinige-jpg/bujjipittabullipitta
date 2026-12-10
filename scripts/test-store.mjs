@@ -13,6 +13,7 @@ import {
  availablePaymentMethods,
  computeDeliveryFee,
  computeOrderTotals,
+ computeProductRatingStats,
  formatWhatsAppPhone,
  generateUniqueProductSlug,
  hasAvailableStock,
@@ -25,11 +26,14 @@ import {
  maxPurchasableQty,
  normalizeIndianPhone,
  normalizeUtr,
+ sanitizeReviewText,
  sanitizeWhatsAppParam,
  sizeOptionsForProduct,
+ sortReviewsNewestFirst,
  validateCheckoutInput,
  validateImageFile,
- validateProductInput
+ validateProductInput,
+ validateReviewInput
 } from "../src/storeHelpers.js";
 
 const validProdId = "11111111-1111-4111-8111-111111111111";
@@ -539,4 +543,37 @@ assert.equal(isAgeValidForProduct(kidsProductRecord, "12 Years"), false);
  assert.equal(validAgeCheckout.payload.items[0].size, "32-34");
 }
 
-console.log("All store helper unit tests passed (delivery fee, totals, phone, UTR, stock, sizes, ages, slugs, product/checkout validation, image checks).");
+// 8. Product star ratings, review sanitization/validation, breakdown & newest-first sorting
+assert.deepEqual(
+ computeProductRatingStats([]),
+ { averageRating: 0, reviewCount: 0, breakdown: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 } },
+ "Products without reviews report zero count/rating without fabricated numbers"
+);
+assert.equal(sanitizeReviewText("<b>Lovely</b>   fabric!\nGreat fit"), "Lovely fabric! Great fit");
+assert.equal(validateReviewInput({ rating: 0, review_text: "Good" }).ok, false, "Rating below 1 rejected");
+assert.equal(validateReviewInput({ rating: 6, review_text: "Good" }).ok, false, "Rating above 5 rejected");
+assert.equal(validateReviewInput({ rating: 5, review_text: "Hi" }).ok, false, "Short review (<3 chars) rejected");
+assert.equal(validateReviewInput({ rating: 5, review_text: "<b>  </b>" }).ok, false, "HTML-only empty review rejected");
+const validRev = validateReviewInput({ rating: 4, review_text: " Soft <script>cotton</script> fabric, fits well. " });
+assert.equal(validRev.ok, true);
+assert.equal(validRev.value.rating, 4);
+assert.equal(validRev.value.review_text, "Soft cotton fabric, fits well.");
+
+const sampleReviews = [
+ { id: "r1", rating: 5, created_at: "2026-12-01T10:00:00Z", approved: true },
+ { id: "r2", rating: 4, created_at: "2026-12-03T10:00:00Z", approved: true },
+ { id: "r3", rating: 5, created_at: "2026-12-02T10:00:00Z", approved: true },
+ { id: "r4", rating: 1, created_at: "2026-12-04T10:00:00Z", approved: false }
+];
+assert.deepEqual(
+ sortReviewsNewestFirst(sampleReviews.filter(r => r.approved)).map(r => r.id),
+ ["r2", "r3", "r1"],
+ "Approved reviews sort newest first"
+);
+assert.deepEqual(
+ computeProductRatingStats(sampleReviews),
+ { averageRating: 4.67, reviewCount: 3, breakdown: { 5: 2, 4: 1, 3: 0, 2: 0, 1: 0 } },
+ "Approved rating average, count, and 1-5 breakdown exclude unapproved reviews"
+);
+
+console.log("All store helper unit tests passed (delivery fee, totals, phone, UTR, stock, sizes, ages, slugs, product/checkout/review validation, ratings, image checks).");

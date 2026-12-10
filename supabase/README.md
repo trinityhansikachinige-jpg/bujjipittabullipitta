@@ -135,3 +135,26 @@ to display age and size together. `products_slug_key` uniqueness is preserved.
 - Optional multi-product photo template secret: `WHATSAPP_ADMIN_ITEM_TEMPLATE` (e.g. `admin_order_item_photo`
   with Image Header + 7 body vars: Order Ref, Product Name, Size, Kids Age, Qty, Unit Price, Subtotal),
   and `WHATSAPP_CUSTOMER_CANCELLED_TEMPLATE` (`customer_order_cancelled`).
+
+## Migration 014 — product reviews, ratings & owner WhatsApp reliability (apply after 013)
+
+`014_reviews_and_whatsapp_enhancements.sql` is additive and idempotent:
+- Adds `public.product_reviews` with `(product_id, customer_id)` uniqueness, HTML-sanitization trigger,
+  RLS policies, and server-side completed-purchase verification (`eligible_completed_order_for_review`,
+  `can_customer_review_product`, `submit_product_review`, `update_product_review`, `delete_product_review`,
+  and `get_product_rating_summaries`).
+- Enqueues `admin_order_cancelled` (owner cancellation WhatsApp alert with order ID, customer, cancelled
+  products, cancellation reason, and refund/payment info) alongside `customer_order_cancelled`.
+- Adds `delivery_status` (`queued`, `processing`, `accepted`, `delivered`, `read`, `failed`), `api_response`,
+  `accepted_at`, `delivered_at`, `read_at`, and `record_whatsapp_webhook_status` so Meta API acceptance is never
+  confused with webhook delivery confirmation.
+- Edge Function `send-whatsapp-notifications` supports `verify_jwt = false` in `supabase/config.toml` (for
+  Vault/`pg_net` trigger calls), text-only fallback template `WHATSAPP_ADMIN_ORDER_TEXT_TEMPLATE`,
+  `WHATSAPP_ADMIN_CANCELLED_TEMPLATE` (default `admin_order_cancelled`), and Meta Webhook GET/POST callbacks
+  (`WHATSAPP_WEBHOOK_VERIFY_TOKEN`, optional `WHATSAPP_APP_SECRET`).
+
+## Custom Domain Setup (`bullipittabujjipitta.store`)
+
+1. Open the existing Vercel project (**Settings → Domains**) and add `bullipittabujjipitta.store` and `www.bullipittabujjipitta.store`.
+2. Configure your domain registrar DNS per Vercel's prompt (typically apex `A` record `@ -> 76.76.21.21` and `CNAME` `www -> cname.vercel-dns.com`).
+3. Verify Supabase Authentication URL Configuration (**Site URL** `https://bullipittabujjipitta.store` and **Redirect URLs** including `https://bullipittabujjipitta.store/**`).

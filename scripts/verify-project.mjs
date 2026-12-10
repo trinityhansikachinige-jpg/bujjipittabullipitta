@@ -203,6 +203,32 @@ assert.match(app, /Login to Continue/, "Checkout enforces customer authenticatio
 assert.match(app, /compatSelect/, "My Orders recovers gracefully even before newer item columns are applied");
 assert.match(app, /markAllRead/, "Admin Panel notifications support read/unread state");
 
+// 014: verified product reviews, homepage star ratings, owner WhatsApp cancellation & delivery tracking, custom domain
+const reviewsWaSql = read("../supabase/migrations/014_reviews_and_whatsapp_enhancements.sql");
+const supaConfig = read("../supabase/config.toml");
+const indexHtml = read("../index.html");
+const robotsTxt = read("../public/robots.txt");
+const sitemapXml = read("../public/sitemap.xml");
+assert.match(supaConfig, /\[functions\.send-whatsapp-notifications\][\s\S]*verify_jwt\s*=\s*false/, "send-whatsapp-notifications disables gateway JWT so cron/pg_net secret dispatch is not blocked with 401");
+assert.match(reviewsWaSql, /create table if not exists public\.product_reviews/i, "014 creates product_reviews table");
+assert.match(reviewsWaSql, /constraint product_reviews_product_customer_uq unique \(product_id, customer_id\)/i, "014 prevents duplicate reviews per product and customer");
+assert.match(reviewsWaSql, /eligible_completed_order_for_review/i, "014 enforces server-side completed purchase eligibility");
+assert.match(reviewsWaSql, /create or replace function public\.submit_product_review/i, "014 creates authenticated buyer review RPC");
+assert.match(reviewsWaSql, /'admin_order_cancelled'/, "014 queues owner WhatsApp alert on order cancellation");
+assert.match(reviewsWaSql, /orders_notify_whatsapp_cancelled/, "014 ensures orders_notify_whatsapp_cancelled trigger is attached to public.orders");
+assert.match(reviewsWaSql, /record_whatsapp_webhook_status/, "014 tracks webhook delivery status separately from Meta API acceptance");
+assert.doesNotMatch(reviewsWaSql, /alter column stock set default/i, "014 never restores default stock to 10 or 1");
+assert.match(whatsappFn, /admin_order_cancelled/, "WhatsApp Edge Function handles owner cancellation alerts");
+assert.match(whatsappFn, /hub\.verify_token/, "WhatsApp Edge Function supports Meta webhook verification & delivery status updates");
+assert.match(reviewsWaSql, /new\.approved:=true;[\s\S]*else[\s\S]*new\.approved:=old\.approved;/i, "014 prevents customers from spoofing or modifying review approval");
+assert.match(reviewsWaSql, /revoke execute on function public\.record_whatsapp_webhook_status\(text,text,text,jsonb\) from anon, authenticated/i, "014 restricts record_whatsapp_webhook_status to service_role only");
+assert.match(whatsappFn, /if \(!appSecret\)[\s\S]*ok: false/, "WhatsApp Edge Function fails closed on webhook POST if WHATSAPP_APP_SECRET is unset");
+assert.match(app, /StarRatingDisplay/, "Homepage and product pages display customer star ratings");
+assert.match(app, /ProductReviewsSection/, "Product detail page renders full customer reviews section");
+assert.match(indexHtml, /https:\/\/bullipittabujjipitta\.store\//, "Canonical domain bullipittabujjipitta.store configured in index.html");
+assert.match(robotsTxt, /bullipittabujjipitta\.store\/sitemap\.xml/, "robots.txt points to bullipittabujjipitta.store sitemap");
+assert.match(sitemapXml, /https:\/\/bullipittabujjipitta\.store\//, "sitemap.xml references bullipittabujjipitta.store");
+
 for (const [name, sqlText] of [["01_structure", diagStructure], ["02_data_counts", diagData]]) {
  const query = sqlText.replace(/--[^\n]*/g, "").trim();
  assert.match(query, /^(with|select)\b/i, `Diagnostic ${name} is read-only`);

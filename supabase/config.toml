@@ -5,3 +5,6 @@ verify_jwt = false
 
 [functions.send-admin-notifications]
 verify_jwt = false
+
+[functions.send-whatsapp-notifications]
+verify_jwt = false
